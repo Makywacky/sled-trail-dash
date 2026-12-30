@@ -8,7 +8,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rider: [Max, Buddy]
         psram: [octal, quad]
     steps:
       - uses: actions/checkout@v4
@@ -23,16 +22,13 @@ jobs:
       - name: Compile
         run: |
           set -o pipefail
-          sed -i 's/^const char MY_NAME\[12\] = "Max";/const char MY_NAME[12] = "${{ matrix.rider }}";/' sled_trail_dash_v2/sled_trail_dash_v2.ino
-          grep -q 'MY_NAME\[12\] = "${{ matrix.rider }}"' sled_trail_dash_v2/sled_trail_dash_v2.ino
           psram=$([ "${{ matrix.psram }}" = octal ] && echo opi || echo enabled)
-          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=$psram" --output-dir out sled_trail_dash_v2 2>&1 | tee build.log
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=$psram" --output-dir out sled_trail_dash_v3 2>&1 | tee build.log
           mkdir fw
-          name=$(echo "${{ matrix.rider }}" | tr A-Z a-z)
-          cp out/*.merged.bin "fw/sled_trail_dash_v2_${name}_${{ matrix.psram }}.bin"
+          cp out/*.merged.bin "fw/sled_trail_dash_v3_${{ matrix.psram }}.bin"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.rider }}-${{ matrix.psram }}
+          name: ${{ matrix.psram }}
           path: fw/*.bin
   publish:
     # Puts the .bin files on the "firmware" branch so a phone can download them directly

@@ -1,19 +1,21 @@
-// Sled Trail Dash v2  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
-// Put this SAME sketch on both boards (v1 and v2 can also talk to each other).
-//
-// New in v2: phone view over Wi-Fi, offline map from the TF card, radio set to 100 mW.
+// Sled Trail Dash v3  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Every board runs the SAME firmware. To pair two: hold BOOT (or View) for 2 seconds on both,
+// or tap Pair on the phone page of both. The pairing and your name are remembered.
+// Version 3 boards don't talk to version 1 or 2, so update both.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus and LovyanGFX.
 //   Tools > Partition Scheme: one with 3 MB for the app, e.g. "Huge APP"
 //   Tools > PSRAM: turn it on (the map needs it; everything else works without)
 //
-// Phone view: join the Wi-Fi network "TrailDash-<name>", then open http://192.168.4.1
+// Phone view: join the Wi-Fi network "TrailDash-XXXX" (XXXX = the board's ID), then open http://192.168.4.1
 // Map: run make_map.py on a computer and copy its "map" folder to a FAT32 TF card.
 // The buddy link is a convenience, not a rescue device: hills and trees block it.
 
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
+#include <esp_mac.h>
+#include <Preferences.h>
 #include <WebServer.h>
 #include <SPI.h>
 #include <SD.h>
@@ -25,8 +27,6 @@
 // ---------- SETTINGS ----------
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
-const char MY_NAME[12] = "Max";          // change on the second board
-const uint16_t GROUP_ID = 4177;          // must match on both boards
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
 const int8_t TX_POWER = 80;              // quarter-dBm steps: 80 = 20 dBm = 100 mW, the chip's maximum
 const bool PHONE_VIEW = true;            // false saves some battery once you're done debugging
@@ -36,9 +36,12 @@ const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
-const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide
+const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide, hold 2 s = pair
+const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold 2 s = pair
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
+
+const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
 const float STOP_KMH = 3, MOVING_KMH = 8;
 const uint32_t AUTO_STOP_MS = 60000;     // still this long = stopped
@@ -48,12 +51,22 @@ const uint32_t BUDDY_LOST_MS = 10000;    // no packet this long = signal lost
 // ---------- TYPES ----------
 enum RideState : uint8_t { RIDING, STOPPED, HELP };
 
+const uint32_t MAGIC = 0x33445453;       // marks our packets ("STD3")
+
 struct __attribute__((packed)) Packet {
-  uint16_t group;
-  uint8_t version, state, hasFix;
+  uint32_t magic;
+  uint8_t state, hasFix;
   char name[12];
   int32_t latE7, lonE7;
   uint16_t kmh10;
+};
+
+// Sent while pairing. "heard" says whose pairing packet the sender has picked up, so
+// each side only finishes once it knows the other one heard it too.
+struct __attribute__((packed)) PairPacket {
+  uint32_t magic;
+  uint8_t heard[6];
+  char name[12];
 };
 
 enum Screen : uint8_t { DASH, MAP_CLOSE, MAP_WIDE };
@@ -65,6 +78,8 @@ struct Banner { char text[48]; uint16_t bg, fg; const char *webBg, *webFg; };
 struct Tile { int z, x, y; bool found; };   // which map tile a cache slot holds
 
 struct Button { int pin; bool down; bool fired; uint32_t since; };
+
+enum Press : uint8_t { NONE, TAP, HOLD };
 
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7796 panel;
@@ -107,6 +122,16 @@ Button stopBtn = {BTN_STOP, false, false, 0}, helpBtn = {BTN_HELP, false, false,
 Screen screen = DASH;
 bool sdOk = false, mapMem = false;
 uint32_t rxCount = 0;
+Preferences prefs;
+char myName[12] = "";
+char boardId[5] = "";
+uint8_t myMac[6] = {}, buddyMac[6] = {};
+bool paired = false;                  // buddyMac and paired are guarded by mux
+bool pairing = false, pairHeard = false;
+uint8_t pairMac[6] = {};              // who we are pairing with
+PairPacket rxPair; uint8_t rxPairMac[6]; bool rxPairNew = false;   // from the radio task, guarded by mux
+uint32_t pairUntil = 0, pairSend = 0, pairTail = 0, pairedAt = 0;
+Button bootBtn = {BTN_BOOT, false, false, 0};
 bool manualStop = false, autoStop = false, helpOn = false, radioOk = false;
 bool homeSet = false, tripAnchor = false, headingKnown = false;
 double homeLat, homeLon, lastLat, lastLon;
@@ -126,6 +151,24 @@ bool pressed(Button &b, uint32_t holdMs) {
   if (!b.down) { b.down = true; b.since = millis(); }
   if (b.fired || millis() - b.since < holdMs) return false;
   return b.fired = true;
+}
+
+// Tells a quick tap from a hold. Taps count when you let go.
+Press tapOrHold(Button &b, uint32_t holdMs) {
+  bool now = digitalRead(b.pin) == LOW;
+  if (now && !b.down) { b.down = true; b.fired = false; b.since = millis(); }
+  else if (now && !b.fired && millis() - b.since >= holdMs) { b.fired = true; return HOLD; }
+  else if (!now && b.down) {
+    b.down = false;
+    if (!b.fired && millis() - b.since >= 40) return TAP;
+  }
+  return NONE;
+}
+
+// Keeps names short and safe to show on the screen and the phone page.
+void cleanName(char *n) {
+  for (char *c = n; *c; c++)
+    if (*c < 32 || *c > 126 || *c == '"' || *c == '\\') *c = '?';
 }
 
 void onNewFix() {
@@ -165,6 +208,16 @@ Banner getBanner(const Buddy &b) {
   if (b.any && b.p.state == HELP) snprintf(n.text, z, "%s NEEDS HELP%s", b.p.name, b.lost ? " (signal lost)" : "");
   else if (helpOn) snprintf(n.text, z, "SENDING HELP");
   else if (!radioOk) snprintf(n.text, z, "Radio failed");
+  else if (pairing && !pairTail) {
+    snprintf(n.text, z, "Pairing: do the same on the other");
+    n.bg = TFT_BLUE; n.webBg = "#06c";
+  } else if (pairedAt && millis() - pairedAt < 5000) {
+    snprintf(n.text, z, "Paired!");
+    n.bg = TFT_DARKGREEN; n.webBg = "#060";
+  } else if (!paired) {
+    snprintf(n.text, z, "Not paired: hold BOOT 2 s on both");
+    n.bg = TFT_DARKGREY; n.webBg = "#555";
+  }
   else if (!b.any) {
     snprintf(n.text, z, "Waiting for buddy");
     n.bg = TFT_DARKGREY; n.webBg = "#555";
@@ -183,24 +236,34 @@ Banner getBanner(const Buddy &b) {
 }
 
 // ---------- RADIO ----------
-void onReceive(const esp_now_recv_info_t *, const uint8_t *data, int len) {
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len == (int)sizeof(PairPacket)) {
+    PairPacket q;
+    memcpy(&q, data, sizeof(q));
+    if (q.magic != MAGIC) return;
+    portENTER_CRITICAL(&mux);
+    if (!rxPairNew) { rxPair = q; memcpy(rxPairMac, info->src_addr, 6); rxPairNew = true; }
+    portEXIT_CRITICAL(&mux);
+    return;
+  }
   Packet p;
   if (len != (int)sizeof(p)) return;
   memcpy(&p, data, sizeof(p));
-  if (p.group != GROUP_ID || p.version != 1 || p.state > HELP) return;
+  if (p.magic != MAGIC || p.state > HELP) return;
   p.name[sizeof(p.name) - 1] = 0;
-  for (char *c = p.name; *c; c++)            // keep the name safe to show on the phone page
-    if (*c < 32 || *c > 126 || *c == '"' || *c == '\\') *c = '?';
+  cleanName(p.name);
   portENTER_CRITICAL(&mux);
-  rxPacket = p; rxAt = millis(); rxAny = true; rxCount++;
+  if (paired && !memcmp(info->src_addr, buddyMac, 6)) {   // only our own buddy
+    rxPacket = p; rxAt = millis(); rxAny = true; rxCount++;
+  }
   portEXIT_CRITICAL(&mux);
 }
 
 void sendPacket() {
   if (!radioOk) return;
   Packet p = {};
-  p.group = GROUP_ID; p.version = 1; p.state = myState(); p.hasFix = haveFix();
-  strncpy(p.name, MY_NAME, sizeof(p.name) - 1);
+  p.magic = MAGIC; p.state = myState(); p.hasFix = haveFix();
+  strncpy(p.name, myName, sizeof(p.name) - 1);
   if (p.hasFix) {
     p.latE7 = (int32_t)lround(gps.location.lat() * 1e7);
     p.lonE7 = (int32_t)lround(gps.location.lng() * 1e7);
@@ -209,10 +272,58 @@ void sendPacket() {
   esp_now_send(BROADCAST, (const uint8_t *)&p, sizeof(p));
 }
 
+// ---------- PAIRING ----------
+void startPairing() {
+  portENTER_CRITICAL(&mux);
+  rxPairNew = false;
+  portEXIT_CRITICAL(&mux);
+  pairing = true; pairHeard = false; pairTail = 0;
+  pairUntil = millis() + PAIR_MS; pairSend = millis();
+}
+
+void sendPair() {
+  PairPacket q = {};
+  q.magic = MAGIC;
+  if (pairHeard) memcpy(q.heard, pairMac, 6);
+  strncpy(q.name, myName, sizeof(q.name) - 1);
+  esp_now_send(BROADCAST, (const uint8_t *)&q, sizeof(q));
+}
+
+void finishPairing() {
+  portENTER_CRITICAL(&mux);
+  memcpy(buddyMac, pairMac, 6);
+  paired = true; rxAny = false; rxCount = 0;
+  portEXIT_CRITICAL(&mux);
+  prefs.putBytes("buddy", pairMac, 6);
+  pairedAt = millis();
+  pairTail = millis() + 5000;             // keep answering a little so the other side finishes too
+}
+
+void updatePairing() {
+  if (!pairing) return;
+  uint32_t now = millis();
+  PairPacket q; uint8_t from[6]; bool got;
+  portENTER_CRITICAL(&mux);
+  got = rxPairNew; rxPairNew = false;
+  q = rxPair; memcpy(from, rxPairMac, 6);
+  portEXIT_CRITICAL(&mux);
+  static const uint8_t nobody[6] = {};
+  if (got) {
+    bool aimedAtMe = !memcmp(q.heard, myMac, 6), aimedAtNobody = !memcmp(q.heard, nobody, 6);
+    if (!pairHeard && (aimedAtMe || aimedAtNobody)) { pairHeard = true; memcpy(pairMac, from, 6); }
+    if (pairHeard && !pairTail && !memcmp(from, pairMac, 6)) {
+      if (aimedAtMe) finishPairing();
+      else if (!aimedAtNobody) pairHeard = false;       // they picked someone else, keep looking
+    }
+  }
+  if ((int32_t)(now - pairSend) >= 0) { sendPair(); pairSend = now + 200 + random(150); }
+  if ((int32_t)(now - (pairTail ? pairTail : pairUntil)) >= 0) pairing = false;
+}
+
 bool startRadio() {
   if (PHONE_VIEW) {
     char ssid[32];
-    snprintf(ssid, sizeof(ssid), "TrailDash-%s", MY_NAME);
+    snprintf(ssid, sizeof(ssid), "TrailDash-%s", boardId);
     WiFi.mode(WIFI_AP_STA);
     if (!WiFi.softAP(ssid, PHONE_PASSWORD, RADIO_CHANNEL)) Serial.println("Phone Wi-Fi failed to start");
   } else WiFi.mode(WIFI_STA);
@@ -463,12 +574,12 @@ void sendData() {
   esp_wifi_get_max_tx_power(&power);
   static char j[1100];
   snprintf(j, sizeof(j),
-    "{\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
+    "{\"name\":\"%s\",\"id\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
     "\"hdgOk\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{"
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Buddy position\":\"%.6f, %.6f\",\"Buddy packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
-    n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
+    myName, boardId, n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, bm, bd, sm, sd,
     (int)gps.satellites.value(), (double)gps.hdop.hdop(), (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
@@ -476,9 +587,26 @@ void sendData() {
   server.send(200, "application/json", j);
 }
 
+void saveName() {
+  String s = server.arg("plain");
+  s.trim();
+  if (s.length() == 0) { server.send(400, "text/plain", "Type a name first"); return; }
+  snprintf(myName, sizeof(myName), "%s", s.c_str());
+  cleanName(myName);
+  prefs.putString("name", myName);
+  server.send(200, "text/plain", "Saved");
+}
+
 // ---------- MAIN ----------
 void setup() {
   Serial.begin(115200);
+  esp_read_mac(myMac, ESP_MAC_WIFI_STA);
+  snprintf(boardId, sizeof(boardId), "%02X%02X", myMac[4], myMac[5]);
+  prefs.begin("traildash", false);
+  snprintf(myName, sizeof(myName), "%s", prefs.getString("name", String("Rider ") + boardId).c_str());
+  cleanName(myName);
+  paired = prefs.getBytes("buddy", buddyMac, 6) == 6;
+  pinMode(BTN_BOOT, INPUT_PULLUP);
   pinMode(BTN_STOP, INPUT_PULLUP);
   pinMode(BTN_HELP, INPUT_PULLUP);
   pinMode(BTN_VIEW, INPUT_PULLUP);
@@ -495,6 +623,8 @@ void setup() {
   if (PHONE_VIEW) {
     server.on("/", []() { server.send(200, "text/html", PAGE); });
     server.on("/data", sendData);
+    server.on("/name", HTTP_POST, saveName);
+    server.on("/pair", HTTP_POST, []() { startPairing(); server.send(200, "text/plain", "Pairing"); });
     server.begin();
   }
 }
@@ -510,7 +640,10 @@ void loop() {
     else manualStop = true;
   }
   if (pressed(helpBtn, 1000)) helpOn = !helpOn;
-  if (pressed(viewBtn, 40)) { screen = (Screen)((screen + 1) % 3); nextDraw = millis(); }
+  Press view = tapOrHold(viewBtn, 2000);
+  if (view == TAP) { screen = (Screen)((screen + 1) % 3); nextDraw = millis(); }
+  if (tapOrHold(bootBtn, 2000) == HOLD || view == HOLD) startPairing();
+  updatePairing();
   if (PHONE_VIEW) server.handleClient();
   loadNextTile();
 
