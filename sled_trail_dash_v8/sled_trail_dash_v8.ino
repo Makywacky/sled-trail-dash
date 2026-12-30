@@ -1,4 +1,4 @@
-// Sled Trail Dash v6  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v8  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -45,7 +45,7 @@ const int GPS_POWER_PIN = 21;            // GPS VCC goes here: on with the dash,
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
-const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide, hold 2 s = pair
+const int BTN_VIEW = 6;                  // button to GND: tap = zoom in/out, hold 2 s = pair
 const int BTN_BOOT = 0;                  // the BOOT button already on the board: power on/off
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
@@ -81,8 +81,6 @@ struct __attribute__((packed)) PairPacket {
   uint8_t heard[6];
   char name[12];
 };
-
-enum Screen : uint8_t { DASH, MAP_CLOSE, MAP_WIDE };
 
 struct Buddy { Packet p; uint32_t age; bool any, lost, hasPos; double lat, lon; };
 
@@ -120,7 +118,7 @@ public:
 
 // ---------- STATE ----------
 LGFX tft;
-LGFX_Sprite bigArrow(&tft), smallArrow(&tft), mapView(&tft);
+LGFX_Sprite compass(&tft), mapView(&tft);
 LGFX_Sprite tileImg[9];          // 3x3 tile cache in PSRAM
 Tile tileInfo[9];
 WebServer server(80);
@@ -134,7 +132,8 @@ uint32_t rxAt = 0;
 bool rxAny = false;
 
 Button stopBtn = {BTN_STOP, false, false, 0}, helpBtn = {BTN_HELP, false, false, 0}, viewBtn = {BTN_VIEW, false, false, 0};
-Screen screen = DASH;
+bool zoomedOut = false;
+float shownHeading = 0;               // glides towards "heading" so the compass moves smoothly
 bool sdOk = false, mapMem = false;
 uint32_t rxCount = 0;
 Preferences prefs;
@@ -154,7 +153,7 @@ double homeLat, homeLon, lastLat, lastLon;
 float heading = 0, topKmh = 0;
 double tripM = 0;
 uint32_t lastUsed = 0;                // last sign that someone is using the dash
-uint32_t stillSince = 0, nextSend = 0, nextDraw = 0;
+uint32_t stillSince = 0, nextSend = 0, nextDraw = 0, nextCompass = 0;
 
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
@@ -372,85 +371,65 @@ void formatDistance(char *out, size_t n, double m) {
   else snprintf(out, n, "%.1f km", m / 1000);
 }
 
-// Arrow pointing "deg" clockwise from straight ahead.
-void drawArrow(LGFX_Sprite &s, int x, int y, float deg, uint16_t color, bool known) {
-  float c = s.width() / 2.0f, r = c - 4, a = deg * DEG_TO_RAD;
-  s.fillScreen(TFT_BLACK);
-  s.drawCircle(c, c, r, TFT_DARKGREY);
-  if (known) {
-    float dx = sinf(a), dy = -cosf(a), px = -dy, py = dx, w = r * 0.5f;
-    float tx = c + dx * r * 0.85f, ty = c + dy * r * 0.85f;
-    float bx = c - dx * r * 0.6f, by = c - dy * r * 0.6f;
-    float nx = c - dx * r * 0.25f, ny = c - dy * r * 0.25f;
-    s.fillTriangle(tx, ty, bx + px * w, by + py * w, nx, ny, color);
-    s.fillTriangle(tx, ty, bx - px * w, by - py * w, nx, ny, color);
+// Screen layout, 480 x 320: compass on top, speed on the left, GPS view on the right, status line below.
+const int COMPASS_H = 84, STATUS_Y = 290;
+const int VIEW_W = 240, VIEW_H = STATUS_Y - COMPASS_H;
+
+// A curved strip that turns with you. The ESP32 has no compass chip, so this is your direction of travel.
+void drawCompass() {
+  const float CX = 240, CY = 820, R = 800, SQUEEZE = 0.3f;   // a big circle whose top edge crosses the screen
+  uint16_t line = headingKnown ? TFT_WHITE : TFT_DARKGREY;
+  static const char *NAMES[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  compass.fillScreen(TFT_BLACK);
+  compass.setTextDatum(textdatum_t::middle_center);
+  for (int d = 0; d < 360; d += 15) {
+    float off = d - shownHeading;
+    while (off > 180) off -= 360;
+    while (off < -180) off += 360;
+    if (fabsf(off) > 66) continue;
+    float a = off * SQUEEZE * DEG_TO_RAD, sx = sinf(a), cy = cosf(a);
+    bool named = d % 45 == 0;
+    float in = R - (named ? 16 : 9);
+    compass.drawWideLine(CX + R * sx, CY - R * cy, CX + in * sx, CY - in * cy, named ? 1.5f : 0.7f, line);
+    if (!named) continue;
+    compass.setTextColor(d == 0 && headingKnown ? (uint16_t)TFT_RED : line);
+    compass.drawString(NAMES[d / 45], (int)(CX + (R - 30) * sx), (int)(CY - (R - 30) * cy), &fonts::Font4);
   }
-  s.pushSprite(x, y);
+  compass.fillTriangle(232, 2, 248, 2, 240, 16, headingKnown ? TFT_ORANGE : TFT_DARKGREY);
+  compass.pushSprite(0, 0);
+}
+
+// Moves the strip a step towards the real heading, the short way round.
+void glideCompass() {
+  float gap = heading - shownHeading;
+  while (gap > 180) gap -= 360;
+  while (gap < -180) gap += 360;
+  shownHeading += gap * 0.25f;
+  if (shownHeading < 0) shownHeading += 360;
+  if (shownHeading >= 360) shownHeading -= 360;
 }
 
 void drawBanner(const Banner &n) {
   static Banner old = {"", 1, 1, "", ""};
   if (!strcmp(old.text, n.text) && old.bg == n.bg) return;
   old = n;
-  tft.fillRect(0, 0, 480, 40, n.bg);
+  tft.fillRect(0, STATUS_Y, 480, 320 - STATUS_Y, n.bg);
   tft.setTextColor(n.fg, n.bg);
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(0);
-  tft.drawString(n.text, 240, 20, &fonts::Font4);
+  tft.drawString(n.text, 240, STATUS_Y + 16, &fonts::Font4);
 }
 
-void drawDash(const Buddy &b) {
-  bool fix = haveFix();
-  double lat = gps.location.lat(), lon = gps.location.lng();
-  char t[48];
-
-  // Left side: speed and trip
+void drawSpeed() {
+  char t[8];
+  if (haveFix()) snprintf(t, sizeof(t), "%d", (int)lroundf(speedKmh())); else strcpy(t, "--");
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(230);
   tft.setTextSize(2);
-  if (fix) snprintf(t, sizeof(t), "%d", (int)lroundf(speedKmh())); else strcpy(t, "--");
-  tft.drawString(t, 120, 105, &fonts::Font7);
+  tft.drawString(t, 118, 176, &fonts::Font7);
   tft.setTextSize(1);
-  tft.drawString("km/h", 120, 172, &fonts::Font4);
-  tft.setTextDatum(textdatum_t::middle_left);
-  tft.setTextPadding(215);
-  snprintf(t, sizeof(t), "Top %d km/h", (int)lroundf(topKmh));
-  tft.drawString(t, 12, 205, &fonts::Font4);
-  snprintf(t, sizeof(t), "Trip %.1f km", tripM / 1000);
-  tft.drawString(t, 12, 235, &fonts::Font4);
-  if (fix && gps.altitude.isValid()) snprintf(t, sizeof(t), "Alt %d m", (int)gps.altitude.meters());
-  else strcpy(t, "Alt --");
-  tft.drawString(t, 12, 265, &fonts::Font4);
-
-  // Right side: arrow and distance to buddy (last known spot if signal is lost)
-  bool buddyPos = b.hasPos && fix;
-  uint16_t col = b.p.state == HELP ? TFT_RED : b.lost ? TFT_ORANGE : TFT_GREEN;
-  float brg = buddyPos ? TinyGPSPlus::courseTo(lat, lon, b.lat, b.lon) - heading : 0;
-  drawArrow(bigArrow, 285, 46, brg, col, buddyPos && headingKnown);
-  if (buddyPos) formatDistance(t, sizeof(t), TinyGPSPlus::distanceBetween(lat, lon, b.lat, b.lon));
-  else strcpy(t, b.any && !b.p.hasFix ? "Buddy: no GPS" : "--");
-  tft.setTextDatum(textdatum_t::middle_center);
-  tft.setTextPadding(220);
-  tft.drawString(t, 360, 212, &fonts::Font4);
-
-  // Way back to where you started
-  bool homePos = homeSet && fix;
-  brg = homePos ? TinyGPSPlus::courseTo(lat, lon, homeLat, homeLon) - heading : 0;
-  drawArrow(smallArrow, 255, 230, brg, TFT_CYAN, homePos && headingKnown);
-  if (homePos) formatDistance(t, sizeof(t), TinyGPSPlus::distanceBetween(lat, lon, homeLat, homeLon));
-  else strcpy(t, "--");
-  tft.setTextDatum(textdatum_t::middle_left);
-  tft.setTextPadding(150);
-  tft.drawString("Start", 322, 242, &fonts::Font2);
-  tft.drawString(t, 322, 265, &fonts::Font4);
-
-  // Bottom line. Heading comes from movement, so arrows are only live while moving.
-  if (gps.charsProcessed() < 10 && millis() > 5000) strcpy(t, "No GPS data: check wiring");
-  else snprintf(t, sizeof(t), "%s  Sats %d  %s", fix ? "GPS OK" : "Searching", (int)gps.satellites.value(),
-                speedKmh() > 5 ? "" : "Arrows live when moving");
-  tft.setTextPadding(460);
-  tft.drawString(t, 12, 306, &fonts::Font2);
+  tft.drawString("km/h", 118, 254, &fonts::Font4);
 }
 
 // ---------- MAP ----------
@@ -467,8 +446,6 @@ void startMap() {
   sdOk = SD.begin(SD_CS_PIN, sdSpi, 20000000);
   mapMem = psramFound();
   if (!mapMem) return;
-  mapView.setColorDepth(16); mapView.setPsram(true);
-  mapMem = mapView.createSprite(480, 280) != nullptr;
   for (int i = 0; i < 9; i++) {
     tileInfo[i] = {-1, 0, 0, false};
     tileImg[i].setColorDepth(16); tileImg[i].setPsram(true);
@@ -494,8 +471,8 @@ bool loadTile(int slot, int z, int x, int y) {
 
 // Loads at most one tile per call, so buttons, GPS and radio never wait long.
 void loadNextTile() {
-  if (screen == DASH || !sdOk || !mapMem || !haveFix()) return;
-  int z = screen == MAP_CLOSE ? ZOOM_CLOSE : ZOOM_WIDE;
+  if (!sdOk || !mapMem || !haveFix()) return;
+  int z = zoomedOut ? ZOOM_WIDE : ZOOM_CLOSE;
   int cx = (int)(mapX(gps.location.lng(), z) / 256), cy = (int)(mapY(gps.location.lat(), z) / 256);
   const int order[9] = {4, 3, 5, 1, 7, 0, 2, 6, 8};       // middle first
   for (int o : order) {
@@ -506,45 +483,57 @@ void loadNextTile() {
   }
 }
 
-// A dot at a position, held at the edge of the map if it is off screen.
+// A dot at a position, held at the edge of the view if it is further away.
 void mapDot(double dx, double dy, uint16_t color, const char *label) {
+  const double MX = VIEW_W / 2 - 14, MY = VIEW_H / 2 - 14;
   double k = 1;
-  if (fabs(dx) > 228) k = 228 / fabs(dx);
-  if (fabs(dy) * k > 128) k = 128 / fabs(dy);
-  int x = 240 + (int)lround(dx * k), y = 140 + (int)lround(dy * k);
+  if (fabs(dx) > MX) k = MX / fabs(dx);
+  if (fabs(dy) * k > MY) k = MY / fabs(dy);
+  int x = VIEW_W / 2 + (int)lround(dx * k), y = VIEW_H / 2 + (int)lround(dy * k);
   mapView.fillCircle(x, y, 9, TFT_BLACK);
   mapView.fillCircle(x, y, 7, color);
-  mapView.setTextColor(TFT_BLACK, TFT_WHITE);
-  mapView.setTextDatum(x < 240 ? textdatum_t::middle_left : textdatum_t::middle_right);
-  mapView.drawString(label, x < 240 ? x + 13 : x - 13, y, &fonts::Font2);
+  if (!label[0]) return;
+  bool right = x < VIEW_W / 2;
+  mapView.setTextColor(TFT_WHITE, TFT_BLACK);
+  mapView.setTextDatum(right ? textdatum_t::middle_left : textdatum_t::middle_right);
+  mapView.drawString(label, right ? x + 13 : x - 13, y, &fonts::Font2);
 }
 
-void drawMapMessage(const char *text) {
-  tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.setTextDatum(textdatum_t::middle_center);
-  tft.setTextPadding(480);
-  tft.drawString(text, 240, 180, &fonts::Font4);
-}
-
-void drawMap(const Buddy &b) {
-  if (!mapMem) return drawMapMessage("Map needs PSRAM turned on");
-  if (!sdOk) return drawMapMessage("No TF card found");
-  if (!gps.location.isValid()) return drawMapMessage("Map: waiting for GPS");
-  int z = screen == MAP_CLOSE ? ZOOM_CLOSE : ZOOM_WIDE;
+// You in the middle, north up, with your buddy and start point around you.
+// Shows the map underneath if there is one on the TF card, otherwise a plain dark view.
+void drawGps(const Buddy &b) {
+  const int CX = VIEW_W / 2, CY = VIEW_H / 2;
+  char t[48], d[16];
+  mapView.fillScreen(TFT_BLACK);
+  if (!haveFix()) {
+    mapView.setTextColor(TFT_WHITE);
+    mapView.setTextDatum(textdatum_t::middle_center);
+    bool silent = gps.charsProcessed() < 10 && millis() > 5000;
+    mapView.drawString(silent ? "No GPS data" : "Finding GPS", CX, CY - 12, &fonts::Font4);
+    if (silent) strcpy(t, "Check the wiring");
+    else snprintf(t, sizeof(t), "%d satellites", (int)gps.satellites.value());
+    mapView.drawString(t, CX, CY + 16, &fonts::Font2);
+    mapView.pushSprite(VIEW_W, COMPASS_H);
+    return;
+  }
+  int z = zoomedOut ? ZOOM_WIDE : ZOOM_CLOSE;
   double lat = gps.location.lat(), lon = gps.location.lng();
   double px = mapX(lon, z), py = mapY(lat, z);
-  int left = (int)px - 240, top = (int)py - 140;
-  bool here = false;
-  mapView.fillScreen(TFT_DARKGREY);
-  for (int y = top / 256; y <= (top + 279) / 256; y++)
-    for (int x = left / 256; x <= (left + 479) / 256; x++) {
-      int s = slotFor(x, y);
-      Tile &t = tileInfo[s];
-      if (t.z != z || t.x != x || t.y != y || !t.found) continue;
-      tileImg[s].pushSprite(&mapView, x * 256 - left, y * 256 - top);
-      if (x == (int)px / 256 && y == (int)py / 256) here = true;
-    }
-  char t[48], d[16];
+  int left = (int)px - CX, top = (int)py - CY;
+  bool tiles = false;
+  if (mapMem && sdOk)
+    for (int y = top / 256; y <= (top + VIEW_H - 1) / 256; y++)
+      for (int x = left / 256; x <= (left + VIEW_W - 1) / 256; x++) {
+        int s = slotFor(x, y);
+        Tile &tile = tileInfo[s];
+        if (tile.z != z || tile.x != x || tile.y != y || !tile.found) continue;
+        tileImg[s].pushSprite(&mapView, x * 256 - left, y * 256 - top);
+        tiles = true;
+      }
+  if (!tiles) {
+    mapView.drawCircle(CX, CY, 45, TFT_DARKGREY);
+    mapView.drawCircle(CX, CY, 90, TFT_DARKGREY);
+  }
   if (homeSet) mapDot(mapX(homeLon, z) - px, mapY(homeLat, z) - py, TFT_CYAN, "Start");
   if (b.hasPos) {
     formatDistance(d, sizeof(d), TinyGPSPlus::distanceBetween(lat, lon, b.lat, b.lon));
@@ -552,27 +541,24 @@ void drawMap(const Buddy &b) {
     mapDot(mapX(b.lon, z) - px, mapY(b.lat, z) - py,
            b.p.state == HELP ? TFT_RED : b.lost ? TFT_ORANGE : TFT_GREEN, t);
   }
-  // You: a blue arrow in the middle. North is up.
   if (headingKnown) {
     float a = heading * DEG_TO_RAD, s = sinf(a), c = cosf(a);
-    mapView.fillTriangle(240 + 16 * s, 140 - 16 * c, 240 - 10 * s - 10 * c, 140 + 10 * c - 10 * s,
-                         240 - 10 * s + 10 * c, 140 + 10 * c + 10 * s, TFT_BLUE);
-  } else mapView.fillCircle(240, 140, 8, TFT_BLUE);
-  mapView.setTextColor(TFT_BLACK, TFT_WHITE);
-  mapView.setTextDatum(textdatum_t::middle_left);
-  if (haveFix()) snprintf(t, sizeof(t), " %d km/h ", (int)lroundf(speedKmh()));
-  else strcpy(t, " GPS lost ");
-  mapView.drawString(t, 4, 18, &fonts::Font4);
-  mapView.drawString(here ? " (c) OpenStreetMap " : " No map tile here ", 4, 270, &fonts::Font2);
-  mapView.pushSprite(0, 40);
+    mapView.fillTriangle(CX + 16 * s, CY - 16 * c, CX - 10 * s - 10 * c, CY + 10 * c - 10 * s,
+                         CX - 10 * s + 10 * c, CY + 10 * c + 10 * s, tiles ? TFT_BLUE : TFT_WHITE);
+  } else mapView.fillCircle(CX, CY, 8, tiles ? TFT_BLUE : TFT_WHITE);
+  if (tiles) {
+    mapView.setTextColor(TFT_BLACK, TFT_WHITE);
+    mapView.setTextDatum(textdatum_t::middle_left);
+    mapView.drawString("(c) OpenStreetMap", 3, VIEW_H - 7, &fonts::Font0);
+  }
+  mapView.pushSprite(VIEW_W, COMPASS_H);
 }
 
 void drawScreen() {
-  static Screen shown = DASH;
   Buddy b = getBuddy();
-  if (shown != screen) { tft.fillRect(0, 40, 480, 280, TFT_BLACK); shown = screen; }
   drawBanner(getBanner(b));
-  if (screen == DASH) drawDash(b); else drawMap(b);
+  drawSpeed();
+  drawGps(b);
 }
 
 // ---------- PHONE VIEW ----------
@@ -595,13 +581,13 @@ void sendData() {
   esp_wifi_get_max_tx_power(&power);
   static char j[1100];
   snprintf(j, sizeof(j),
-    "{\"name\":\"%s\",\"id\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
-    "\"hdgOk\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{"
+    "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
+    "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{"
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Buddy position\":\"%.6f, %.6f\",\"Buddy packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
-    myName, boardId, n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
-    headingKnown, bm, bd, sm, sd,
+    myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
+    headingKnown, (int)heading, bm, bd, sm, sd,
     (int)gps.satellites.value(), (double)gps.hdop.hdop(), (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
     power / 4.0, sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
@@ -700,8 +686,9 @@ void setup() {
   tft.setRotation(1);
   tft.setBrightness(255);
   tft.fillScreen(TFT_BLACK);
-  bigArrow.setColorDepth(16);  bigArrow.createSprite(150, 150);
-  smallArrow.setColorDepth(16); smallArrow.createSprite(56, 56);
+  bool psram = psramFound();
+  compass.setColorDepth(psram ? 16 : 8); compass.setPsram(psram); compass.createSprite(480, COMPASS_H);
+  mapView.setColorDepth(psram ? 16 : 8); mapView.setPsram(psram); mapView.createSprite(VIEW_W, VIEW_H);
   startMap();
   radioOk = startRadio();
   if (PHONE_VIEW) {
@@ -725,7 +712,7 @@ void loop() {
   }
   if (pressed(helpBtn, 1000)) helpOn = !helpOn;
   Press view = tapOrHold(viewBtn, 2000);
-  if (view == TAP) { screen = (Screen)((screen + 1) % 3); nextDraw = millis(); }
+  if (view == TAP) { zoomedOut = !zoomedOut; nextDraw = millis(); }
   if (view == HOLD) startPairing();
   if (tapOrHold(bootBtn, OFF_HOLD_MS) == HOLD) { turnOff("Off. Let go of the button."); return; }
 
@@ -742,5 +729,6 @@ void loop() {
     sendPacket();
     nextSend = now + 900 + random(200);   // jitter so the two boards don't collide
   }
+  if ((int32_t)(now - nextCompass) >= 0) { glideCompass(); drawCompass(); nextCompass = now + 100; }
   if ((int32_t)(now - nextDraw) >= 0) { drawScreen(); nextDraw = now + 250; }
 }
