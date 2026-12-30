@@ -1,4 +1,4 @@
-// Sled Trail Dash v13  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v14  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v13"
+#define VERSION "v14"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -95,6 +95,9 @@ struct Banner { char text[48]; uint16_t bg, fg; const char *webBg, *webFg; };
 
 struct Tile { int z, x, y; bool found; };   // which map tile a cache slot holds
 
+// One satellite from the GPS module's own list. Signal 0 = expected overhead but not heard.
+struct Sat { char sys; uint8_t id, signal, elevation; uint16_t azimuth; uint32_t seenAt, usedAt; };
+
 struct Button { int pin; bool down; bool fired; uint32_t since; };
 
 struct Ride { bool valid, homeSet; double homeLat, homeLon, tripM; float topKmh; time_t offAt; };
@@ -149,6 +152,9 @@ bool zoomedOut = false;
 float shownHeading = 0;               // glides towards "heading" so the compass moves smoothly
 bool sdOk = false, mapMem = false;
 uint32_t rxCount = 0;
+const int MAX_SATS = 48;
+Sat satList[MAX_SATS];
+int satCount = 0;
 Preferences prefs;
 RTC_DATA_ATTR Ride savedRide;             // survives while "off", lost if the battery is unplugged
 char myName[12] = "";
@@ -167,6 +173,103 @@ float heading = 0, topKmh = 0;
 double tripM = 0;
 uint32_t lastUsed = 0;                // last sign that someone is using the dash
 uint32_t stillSince = 0, nextSend = 0, nextDraw = 0, nextCompass = 0;
+
+// ---------- SATELLITE LIST ----------
+// TinyGPSPlus only gives the number in use, so this reads the GSV (in view) and GSA (in use) lines itself.
+Sat *findSat(char sys, int id, bool add) {
+  for (int i = 0; i < satCount; i++)
+    if (satList[i].sys == sys && satList[i].id == id) return &satList[i];
+  if (!add || satCount >= MAX_SATS) return nullptr;
+  satList[satCount] = {};
+  satList[satCount].sys = sys; satList[satCount].id = id;
+  return &satList[satCount++];
+}
+
+char satSystem(const char *talker) {
+  if (!strncmp(talker, "GP", 2)) return 'G';                                    // GPS
+  if (!strncmp(talker, "BD", 2) || !strncmp(talker, "GB", 2)) return 'B';       // BeiDou
+  if (!strncmp(talker, "GL", 2)) return 'R';                                    // GLONASS
+  if (!strncmp(talker, "GA", 2)) return 'E';                                    // Galileo
+  return '?';
+}
+
+void parseSatLine(char *line) {
+  static int gsaInRow = 0;                         // which "GN" GSA line this is, if it doesn't say its system
+  char *star = strchr(line, '*');
+  if (line[0] != '$' || !star || strlen(line) < 7) return;
+  uint8_t sum = 0;
+  for (char *c = line + 1; c < star; c++) sum ^= *c;
+  if (sum != (uint8_t)strtoul(star + 1, nullptr, 16)) return;
+  *star = 0;
+  char *f[24]; int n = 0;                          // split at commas, keeping empty fields
+  for (char *c = line; c && n < 24; ) {
+    f[n++] = c;
+    c = strchr(c, ',');
+    if (c) *c++ = 0;
+  }
+  bool gsa = !strcmp(line + 3, "GSA");
+  if (!gsa) gsaInRow = 0;
+  if (!strcmp(line + 3, "GSV")) {
+    char sys = satSystem(line + 1);
+    for (int i = 4; i + 3 < n; i += 4) {
+      int id = atoi(f[i]);
+      if (id <= 0 || id > 255) continue;
+      Sat *sat = findSat(sys, id, true);
+      if (!sat) continue;
+      sat->elevation = atoi(f[i + 1]); sat->azimuth = atoi(f[i + 2]); sat->signal = atoi(f[i + 3]);
+      sat->seenAt = millis();
+    }
+  } else if (gsa && n >= 18) {
+    char sys = satSystem(line + 1);
+    if (sys == '?') {
+      int id = n > 18 ? atoi(f[18]) : 0;
+      if (id == 0) id = gsaInRow == 0 ? 1 : 4;     // these modules list GPS first, then BeiDou
+      sys = id == 1 ? 'G' : id == 2 ? 'R' : id == 3 ? 'E' : id == 4 ? 'B' : '?';
+    }
+    gsaInRow++;
+    for (int i = 3; i < 15; i++) {
+      Sat *sat = atoi(f[i]) > 0 ? findSat(sys, atoi(f[i]), false) : nullptr;
+      if (sat) sat->usedAt = millis();
+    }
+  }
+}
+
+void readSatChar(char c) {
+  static char line[100];
+  static size_t len = 0;
+  if (c == '$') len = 0;
+  if (c == '\r' || c == '\n') {
+    line[len] = 0;
+    if (len) parseSatLine(line);
+    len = 0;
+  } else if (len < sizeof(line) - 1) line[len++] = c;
+}
+
+bool satUsed(const Sat &a) { return a.usedAt && millis() - a.usedAt < 3000; }
+
+// Drops satellites that left the list, then sorts strongest first.
+void tidySats() {
+  int keep = 0;
+  for (int i = 0; i < satCount; i++)
+    if (millis() - satList[i].seenAt < 5000) satList[keep++] = satList[i];
+  satCount = keep;
+  for (int i = 1; i < satCount; i++)
+    for (int j = i; j > 0 && satList[j].signal > satList[j - 1].signal; j--) {
+      Sat t = satList[j]; satList[j] = satList[j - 1]; satList[j - 1] = t;
+    }
+}
+
+int satsHeard() {
+  int n = 0;
+  for (int i = 0; i < satCount; i++) n += satList[i].signal > 0;
+  return n;
+}
+
+int satsUsed() {
+  int n = 0;
+  for (int i = 0; i < satCount; i++) n += satUsed(satList[i]);
+  return n;
+}
 
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
@@ -503,7 +606,9 @@ void oledStatus(const Buddy &b, bool fix, int sats) {
     oled.drawStr(0, 23, t);
     oled.drawStr(0, 36, phone ? "Phone: connected" : "Phone: not connected");
   } else oled.drawStr(0, 23, "Phone view is off");
-  snprintf(t, sizeof(t), "GPS: %s, %d sats", fix ? "locked" : gps.charsProcessed() < 10 ? "no data" : "searching", sats);
+  if (fix) snprintf(t, sizeof(t), "GPS: locked, %d sats", sats);
+  else if (gps.charsProcessed() < 10) strcpy(t, "GPS: no data");
+  else snprintf(t, sizeof(t), "GPS: searching, sees %d", satsHeard());
   oled.drawStr(0, 49, t);
   snprintf(t, sizeof(t), "%s: %s", b.any ? b.p.name : "Rider 2",
            !paired ? "not paired" : !b.any ? "waiting" : b.lost ? "signal lost" : "connected");
@@ -527,6 +632,7 @@ void drawOled() {
   int sats = (int)gps.satellites.value();
   char speed[8], t[24];
   if (fix) snprintf(speed, sizeof(speed), "%d", (int)lroundf(speedKmh())); else strcpy(speed, "--");
+  tidySats();
   Buddy b = getBuddy();
   bool dark = oledShouldBeDark(b);
   if (dark != oledDark) { oledDark = dark; oled.setPowerSave(dark); }
@@ -553,10 +659,20 @@ void drawOled() {
     else strcpy(t, "Ride to set it");
     oledCentre(t, 58, u8g2_font_helvR10_tr);
   } else if (oledPage == 4) {
-    snprintf(t, sizeof(t), "%d", sats);
-    oledCentre(t, 34, u8g2_font_logisoso32_tn);
-    oledCentre("satellites", 48, u8g2_font_helvR08_tr);
-    oledCentre(fix ? "GPS locked" : "Searching", 62, u8g2_font_helvR08_tr);
+    // A bar per satellite, strongest first: solid = in use, outline = heard but not locked
+    int heard = satsHeard();
+    snprintf(t, sizeof(t), "Sees %d, using %d", heard, satsUsed());
+    oled.setFont(u8g2_font_helvR08_tr);
+    oled.drawStr(0, 9, t);
+    if (heard == 0) oledCentre("No signals yet", 38, u8g2_font_helvR10_tr);
+    oled.setFont(u8g2_font_4x6_tr);
+    for (int i = 0; i < heard && i < 14; i++) {
+      int h = constrain((int)satList[i].signal, 4, 50) * 42 / 50;
+      if (satUsed(satList[i])) oled.drawBox(i * 9, 55 - h, 7, h);
+      else oled.drawFrame(i * 9, 55 - h, 7, h);
+      snprintf(t, sizeof(t), "%02d", satList[i].id % 100);
+      oled.drawStr(i * 9, 63, t);
+    }
   } else {
     oled.setFont(u8g2_font_logisoso32_tn);
     oled.drawStr(0, 40, speed);
@@ -733,6 +849,19 @@ void sendData() {
   server.send(200, "application/json", j);
 }
 
+// [system, id, signal, elevation, azimuth, in use] for each satellite
+void sendSats() {
+  tidySats();
+  static char j[MAX_SATS * 32 + 4];
+  size_t n = snprintf(j, sizeof(j), "[");
+  for (int i = 0; i < satCount && n < sizeof(j) - 34; i++) {
+    const Sat &a = satList[i];
+    n += snprintf(j + n, sizeof(j) - n, "%s[\"%c\",%d,%d,%d,%d,%d]", i ? "," : "", a.sys, a.id, a.signal, a.elevation, a.azimuth, satUsed(a));
+  }
+  snprintf(j + n, sizeof(j) - n, "]");
+  server.send(200, "application/json", j);
+}
+
 // ---------- UPDATE OVER WI-FI ----------
 // The new firmware goes in the spare slot. The dash only switches to it once the whole file
 // has arrived and checked out, so a dropped connection leaves the current version running.
@@ -874,6 +1003,7 @@ void setup() {
   if (PHONE_VIEW) {
     server.on("/", []() { server.send(200, "text/html", PAGE); });
     server.on("/data", sendData);
+    server.on("/sats", sendSats);
     server.on("/name", HTTP_POST, saveName);
     server.on("/update", HTTP_POST, updateDone, updateChunk);
     server.on("/pair", HTTP_POST, []() { startPairing(); server.send(200, "text/plain", "Pairing"); });
@@ -884,8 +1014,11 @@ void setup() {
 }
 
 void loop() {
-  while (Serial1.available())
-    if (gps.encode(Serial1.read()) && gps.location.isUpdated()) onNewFix();
+  while (Serial1.available()) {
+    char c = Serial1.read();
+    readSatChar(c);
+    if (gps.encode(c) && gps.location.isUpdated()) onNewFix();
+  }
 
   RideState before = myState();
   updateStopped();

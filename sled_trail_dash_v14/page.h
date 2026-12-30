@@ -8,10 +8,13 @@ svg{display:block;width:100%}text{fill:#fff;text-anchor:middle;font-family:syste
 #s{font-size:min(26vw,150px);font-weight:700;line-height:1;font-variant-numeric:tabular-nums}#u{font-size:22px;color:#bbb}
 #b{padding:12px;font-size:19px;font-weight:600;text-align:center}
 details{padding:14px}summary{padding:6px 0;color:#bbb}pre{font-size:14px;color:#bbb;white-space:pre-wrap}
-input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #555;background:#222;color:#fff}input{width:9em}</style></head><body>
+input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #555;background:#222;color:#fff}input{width:9em}.k{font-size:14px;color:#bbb}.q{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:15px}.q>span:first-child{width:6.6em}.q>span:last-child{width:5.6em;color:#bbb}
+.t{flex:1;height:14px;background:#1a1a1a}.t i{display:block;height:14px;box-sizing:border-box;border:2px solid #fa0}.t .u{background:#0c0;border-color:#0c0}</style></head><body>
 <svg id=c viewBox="0 0 480 84" role=img aria-label="Direction of travel"></svg>
 <div id=main><div><div id=s>--</div><div id=u>km/h</div></div><svg id=g viewBox="-100 -100 200 200" role=img aria-label="Rider 2 and start point around you"></svg></div>
 <div id=b>Connecting</div>
+<details id=sd><summary>Satellites, live</summary><p id=sn role=status>Listening</p><div id=sl></div>
+<p class=k>Solid green: in use. Outline: heard, but not locked. Above 30 is a good signal, below 20 is usually too weak.</p></details>
 <details><summary>Settings and debug</summary>
 <p><input id=nm maxlength=11 aria-label="Your name" placeholder="Your name"> <button onclick="post('/name',$('nm').value)">Save name</button></p>
 <p><button onclick="post('/pair','')">Pair with Rider 2</button></p><p><label for=fw>Update over Wi-Fi: pick the file ending in _update.bin</label></p><p><input id=fw type=file accept=".bin,application/octet-stream" style="width:14em"> <button id=up onclick="update()">Update</button></p><p id=msg role=status></p><pre id=dbg></pre></details><script>
@@ -28,6 +31,13 @@ function update(){
  x.onload=()=>{$('up').disabled=false;say(x.status==200?'Updated. The dash is restarting. Rejoin its Wi-Fi and reload this page':x.responseText)};
  x.onerror=()=>{$('up').disabled=false;say('The connection dropped. Reload and check the version below. If it has not changed, try again')};
  x.open('POST','/update');x.send(d)}
+const SYS={G:'GPS',B:'BeiDou',R:'GLONASS',E:'Galileo'};
+async function sats(){if($('sd').open)try{
+ const l=await(await fetch('/sats',{cache:'no-store'})).json(),h=l.filter(s=>s[2]>0),q=l.length-h.length;
+ $('sn').textContent=`Hears ${h.length}, using ${l.filter(s=>s[5]).length}`+(q?`. ${q} more should be up there, but no signal`:'');
+ $('sl').innerHTML=h.map(s=>`<div class=q><span>${SYS[s[0]]||'Other'} ${s[1]}</span><span class=t><i class="${s[5]?'u':''}" style="width:${Math.min(s[2]*2,100)}%"></i></span><span>${s[2]} ${s[5]?'in use':'heard'}</span></div>`).join('')
+}catch(e){$('sn').textContent='No answer from the dash'}
+setTimeout(sats,1000)}
 function compass(){
  const gap=((want-shown)%360+540)%360-180;shown+=gap*.12;
  const key=shown.toFixed(1)+known;if(key!==last){last=key;
@@ -54,4 +64,4 @@ async function tick(){try{
  $('s').textContent=j.fix?j.kmh:'--';want=j.hdg;known=!!j.hdgOk;gps(j);
  $('dbg').textContent=Object.entries({'Top speed':j.top+' km/h','Trip':j.trip+' km','Altitude':j.fix?j.alt+' m':'--',...j.debug}).map(([k,v])=>k+': '+v).join('\n');
 }catch(e){$('b').textContent='No connection to the dash';$('b').style.background='#a00';$('b').style.color='#fff'}
-setTimeout(tick,300)}tick();compass();</script></body></html>)HTML";
+setTimeout(tick,300)}tick();compass();sats();</script></body></html>)HTML";
