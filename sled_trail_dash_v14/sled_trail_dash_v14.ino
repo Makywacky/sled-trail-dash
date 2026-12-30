@@ -3,7 +3,7 @@
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
 //
-// Power: hold BOOT 5 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
+// Power: hold BOOT 3 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
 // The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus, LovyanGFX and U8g2.
@@ -55,7 +55,7 @@ const int BTN_BOOT = 0;                  // the BOOT button already on the board
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
 
-const uint32_t OFF_HOLD_MS = 5000, ON_HOLD_MS = 1000;
+const uint32_t OFF_HOLD_MS = 3000, ON_HOLD_MS = 1000;
 const time_t KEEP_RIDE_S = 6 * 3600;     // back on within 6 hours = same ride (trip, top speed, start point)
 const uint32_t AUTO_OFF_MS = 30 * 60000UL;   // turns itself off after this long with no riding, buttons or phone page
 const uint32_t AUTO_OFF_WARN_MS = 60000;     // warns this long before
@@ -640,7 +640,7 @@ void drawOled() {
   oled.clearBuffer();
   if (offHeld()) {
     oledCentre("Powering off", 24, u8g2_font_helvB14_tr);
-    oledBar(1 + offHeld() / 1000);
+    oledBar(1 + (offHeld() - 500) * 5 / (OFF_HOLD_MS - 500));
     oledCentre("Let go to cancel", 61, u8g2_font_helvR08_tr);
   } else if (b.any && b.p.state == HELP) {         // more important than any page
     oledCentre(b.p.name, 26, u8g2_font_helvB14_tr);
