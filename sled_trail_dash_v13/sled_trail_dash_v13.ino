@@ -1,9 +1,9 @@
-// Sled Trail Dash v12  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v13  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
 //
-// Power: hold BOOT 2 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
+// Power: hold BOOT 5 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
 // The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus, LovyanGFX and U8g2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v12"
+#define VERSION "v13"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -55,10 +55,12 @@ const int BTN_BOOT = 0;                  // the BOOT button already on the board
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
 
-const uint32_t OFF_HOLD_MS = 2000, ON_HOLD_MS = 1000;
+const uint32_t OFF_HOLD_MS = 5000, ON_HOLD_MS = 1000;
 const time_t KEEP_RIDE_S = 6 * 3600;     // back on within 6 hours = same ride (trip, top speed, start point)
 const uint32_t AUTO_OFF_MS = 30 * 60000UL;   // turns itself off after this long with no riding, buttons or phone page
 const uint32_t AUTO_OFF_WARN_MS = 60000;     // warns this long before
+const float OLED_OFF_KMH = 10, OLED_ON_KMH = 5;   // the OLED goes dark while you ride
+const uint32_t OLED_PEEK_MS = 10000;     // a BOOT tap lights it this long while riding
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
 const float STOP_KMH = 3, MOVING_KMH = 8;
@@ -125,7 +127,9 @@ public:
 LGFX tft;
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
 bool oledOk = false;
-int oledPage = 0;                     // 0 everything, 1 speed, 2 heading, 3 satellites
+int oledPage = 0;                     // 0 status, 1 everything, 2 speed, 3 heading, 4 satellites
+bool oledDark = false, oledRiding = false;
+uint32_t oledPeekUntil = 0, welcomeUntil = 0;
 uint32_t nextOled = 0;
 LGFX_Sprite compass(&tft), mapView(&tft);
 LGFX_Sprite tileImg[9];          // 3x3 tile cache in PSRAM
@@ -227,10 +231,13 @@ Buddy getBuddy() {
 }
 
 // Buddy's trouble wins, then your own state.
+uint32_t offHeld();
+
 Banner getBanner(const Buddy &b) {
   Banner n = {"", TFT_RED, TFT_WHITE, "#d00", "#fff"};
   size_t z = sizeof(n.text);
   if (b.any && b.p.state == HELP) snprintf(n.text, z, "%s NEEDS HELP%s", b.p.name, b.lost ? " (signal lost)" : "");
+  else if (offHeld()) snprintf(n.text, z, "Keep holding to turn off");
   else if (helpOn) snprintf(n.text, z, "SENDING HELP");
   else if (!radioOk) snprintf(n.text, z, "Radio failed");
   else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
@@ -460,8 +467,60 @@ void oledCentre(const char *text, int y, const uint8_t *font) {
   oled.drawStr((128 - oled.getStrWidth(text)) / 2, y, text);
 }
 
-void drawOled() {
+// Five blocks, "done" of them filled in.
+void oledBar(int done) {
+  for (int i = 0; i < 5; i++) {
+    if (i < done) oled.drawBox(4 + i * 25, 36, 20, 10);
+    else oled.drawFrame(4 + i * 25, 36, 20, 10);
+  }
+}
+
+void oledStartStep(int step, const char *what) {
   if (!oledOk) return;
+  oled.clearBuffer();
+  oledCentre(step < 5 ? "Powering on" : "Welcome", 24, u8g2_font_helvB14_tr);
+  oledBar(step);
+  oledCentre(what, 61, u8g2_font_helvR08_tr);
+  oled.sendBuffer();
+  delay(150);                                      // long enough to see
+}
+
+// How long BOOT has been held towards switching off, 0 if it's just a tap so far.
+uint32_t offHeld() {
+  if (!bootBtn.down || bootBtn.fired) return 0;
+  uint32_t held = millis() - bootBtn.since;
+  return held >= 500 ? held : 0;
+}
+
+void oledStatus(const Buddy &b, bool fix, int sats) {
+  char t[48];
+  bool phone = PHONE_VIEW && WiFi.softAPgetStationNum() > 0;
+  oled.setFont(u8g2_font_helvR08_tr);
+  if (PHONE_VIEW) {
+    snprintf(t, sizeof(t), "Wi-Fi: TrailDash-%s", boardId);
+    oled.drawStr(0, 10, t);
+    if (phone) strcpy(t, "Open 192.168.4.1"); else snprintf(t, sizeof(t), "Password: %s", PHONE_PASSWORD);
+    oled.drawStr(0, 23, t);
+    oled.drawStr(0, 36, phone ? "Phone: connected" : "Phone: not connected");
+  } else oled.drawStr(0, 23, "Phone view is off");
+  snprintf(t, sizeof(t), "GPS: %s, %d sats", fix ? "locked" : gps.charsProcessed() < 10 ? "no data" : "searching", sats);
+  oled.drawStr(0, 49, t);
+  snprintf(t, sizeof(t), "%s: %s", b.any ? b.p.name : "Rider 2",
+           !paired ? "not paired" : !b.any ? "waiting" : b.lost ? "signal lost" : "connected");
+  oled.drawStr(0, 62, t);
+}
+
+// Dark while riding, unless you ask for it or Rider 2 needs help.
+bool oledShouldBeDark(const Buddy &b) {
+  float v = speedKmh();
+  if (v >= OLED_OFF_KMH) oledRiding = true;
+  else if (v < OLED_ON_KMH) oledRiding = false;
+  bool peek = (int32_t)(oledPeekUntil - millis()) > 0;
+  return oledRiding && !peek && !offHeld() && !(b.any && b.p.state == HELP);
+}
+
+void drawOled() {
+  if (!oledOk || (int32_t)(welcomeUntil - millis()) > 0) return;
   static const char *NAMES[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
   const char *dir = headingKnown ? NAMES[(int)lroundf(heading / 45) % 8] : "--";
   bool fix = haveFix();
@@ -469,22 +528,31 @@ void drawOled() {
   char speed[8], t[24];
   if (fix) snprintf(speed, sizeof(speed), "%d", (int)lroundf(speedKmh())); else strcpy(speed, "--");
   Buddy b = getBuddy();
+  bool dark = oledShouldBeDark(b);
+  if (dark != oledDark) { oledDark = dark; oled.setPowerSave(dark); }
+  if (dark) return;
   oled.clearBuffer();
-  if (b.any && b.p.state == HELP) {                // more important than any page
+  if (offHeld()) {
+    oledCentre("Powering off", 24, u8g2_font_helvB14_tr);
+    oledBar(1 + offHeld() / 1000);
+    oledCentre("Let go to cancel", 61, u8g2_font_helvR08_tr);
+  } else if (b.any && b.p.state == HELP) {         // more important than any page
     oledCentre(b.p.name, 26, u8g2_font_helvB14_tr);
     oledCentre("NEEDS HELP", 50, u8g2_font_helvB14_tr);
   } else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
     oledCentre("Turning off", 28, u8g2_font_helvB14_tr);
     oledCentre("Tap BOOT to stay on", 50, u8g2_font_helvR08_tr);
-  } else if (oledPage == 1) {
+  } else if (oledPage == 0) {
+    oledStatus(b, fix, sats);
+  } else if (oledPage == 2) {
     oledCentre(speed, 50, u8g2_font_logisoso50_tn);
     oledCentre("km/h", 63, u8g2_font_helvR08_tr);
-  } else if (oledPage == 2) {
+  } else if (oledPage == 3) {
     oledCentre(dir, 34, u8g2_font_helvB24_tr);
     if (headingKnown) snprintf(t, sizeof(t), "%d degrees", (int)lroundf(heading) % 360);
     else strcpy(t, "Ride to set it");
     oledCentre(t, 58, u8g2_font_helvR10_tr);
-  } else if (oledPage == 3) {
+  } else if (oledPage == 4) {
     snprintf(t, sizeof(t), "%d", sats);
     oledCentre(t, 34, u8g2_font_logisoso32_tn);
     oledCentre("satellites", 48, u8g2_font_helvR08_tr);
@@ -734,7 +802,7 @@ void turnOff(const char *message) {
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(0);
   tft.drawString(message, 240, 160, &fonts::Font4);
-  if (oledOk) { oled.clearBuffer(); oledCentre("Off", 38, u8g2_font_helvB14_tr); oled.sendBuffer(); }
+  if (oledOk) { oled.setPowerSave(0); oled.clearBuffer(); oledCentre("Off", 38, u8g2_font_helvB14_tr); oled.sendBuffer(); }
   while (digitalRead(BTN_BOOT) == LOW) delay(10);
   tft.setBrightness(0);
   tft.sleep();
@@ -789,6 +857,9 @@ void setup() {
   pinMode(BTN_VIEW, INPUT_PULLUP);
   Serial1.setRxBufferSize(2048);           // GPS data waits here while the screen draws
   Serial1.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  startOled();
+  oledStartStep(1, "GPS");
+  oledStartStep(2, "Screen");
   tft.init();
   tft.setRotation(1);
   tft.setBrightness(255);
@@ -796,8 +867,9 @@ void setup() {
   bool psram = psramFound();
   compass.setColorDepth(psram ? 16 : 8); compass.setPsram(psram); compass.createSprite(480, COMPASS_H);
   mapView.setColorDepth(psram ? 16 : 8); mapView.setPsram(psram); mapView.createSprite(VIEW_W, VIEW_H);
-  startOled();
+  oledStartStep(3, "Map card");
   startMap();
+  oledStartStep(4, "Radio");
   radioOk = startRadio();
   if (PHONE_VIEW) {
     server.on("/", []() { server.send(200, "text/html", PAGE); });
@@ -807,6 +879,8 @@ void setup() {
     server.on("/pair", HTTP_POST, []() { startPairing(); server.send(200, "text/plain", "Pairing"); });
     server.begin();
   }
+  oledStartStep(5, myName);
+  welcomeUntil = millis() + 1500;
 }
 
 void loop() {
@@ -825,7 +899,14 @@ void loop() {
   if (view == HOLD) startPairing();
   Press boot = tapOrHold(bootBtn, OFF_HOLD_MS);
   if (boot == HOLD) { turnOff("Off. Let go of the button."); return; }
-  if (boot == TAP) { oledPage = (oledPage + 1) % 4; nextOled = millis(); }
+  if (boot == TAP && millis() - bootBtn.since < 500) {   // letting go of a longer press just cancels it
+    if (oledDark) oledPeekUntil = millis() + OLED_PEEK_MS;       // first tap only wakes the screen
+    else {
+      oledPage = (oledPage + 1) % 5;
+      if (oledRiding) oledPeekUntil = millis() + OLED_PEEK_MS;
+    }
+    nextOled = millis();
+  }
 
   bool button = false;
   for (int pin : {BTN_BOOT, BTN_VIEW, BTN_STOP, BTN_HELP}) button = button || digitalRead(pin) == LOW;
@@ -840,7 +921,7 @@ void loop() {
     sendPacket();
     nextSend = now + 900 + random(200);   // jitter so the two boards don't collide
   }
-  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + 250; }
+  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + (offHeld() ? 100 : 250); }
   if ((int32_t)(now - nextCompass) >= 0) { glideCompass(); drawCompass(); nextCompass = now + 100; }
   if ((int32_t)(now - nextDraw) >= 0) { drawScreen(); nextDraw = now + 250; }
 }
