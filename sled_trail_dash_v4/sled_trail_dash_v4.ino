@@ -1,7 +1,10 @@
-// Sled Trail Dash v3  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
-// Every board runs the SAME firmware. To pair two: hold BOOT (or View) for 2 seconds on both,
-// or tap Pair on the phone page of both. The pairing and your name are remembered.
-// Version 3 boards don't talk to version 1 or 2, so update both.
+// Sled Trail Dash v4  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
+// or hold View for 2 seconds on both. The pairing and your name are remembered.
+// Versions 3 and 4 can talk to each other, but not to version 1 or 2.
+//
+// Power: hold BOOT 2 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
+// The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus and LovyanGFX.
 //   Tools > Partition Scheme: one with 3 MB for the app, e.g. "Huge APP"
@@ -16,6 +19,10 @@
 #include <esp_wifi.h>
 #include <esp_mac.h>
 #include <Preferences.h>
+#include <esp_sleep.h>
+#include <driver/rtc_io.h>
+#include <driver/gpio.h>
+#include <time.h>
 #include <WebServer.h>
 #include <SPI.h>
 #include <SD.h>
@@ -34,13 +41,16 @@ const char PHONE_PASSWORD[] = "sledtrail"; // at least 8 characters; change it
 
 const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
+const int GPS_POWER_PIN = 21;            // GPS VCC goes here: on with the dash, off with the dash
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide, hold 2 s = pair
-const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold 2 s = pair
+const int BTN_BOOT = 0;                  // the BOOT button already on the board: power on/off
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
 
+const uint32_t OFF_HOLD_MS = 2000, ON_HOLD_MS = 1000;
+const time_t KEEP_RIDE_S = 6 * 3600;     // back on within 6 hours = same ride (trip, top speed, start point)
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
 const float STOP_KMH = 3, MOVING_KMH = 8;
@@ -78,6 +88,8 @@ struct Banner { char text[48]; uint16_t bg, fg; const char *webBg, *webFg; };
 struct Tile { int z, x, y; bool found; };   // which map tile a cache slot holds
 
 struct Button { int pin; bool down; bool fired; uint32_t since; };
+
+struct Ride { bool valid, homeSet; double homeLat, homeLon, tripM; float topKmh; time_t offAt; };
 
 enum Press : uint8_t { NONE, TAP, HOLD };
 
@@ -123,6 +135,7 @@ Screen screen = DASH;
 bool sdOk = false, mapMem = false;
 uint32_t rxCount = 0;
 Preferences prefs;
+RTC_DATA_ATTR Ride savedRide;             // survives while "off", lost if the battery is unplugged
 char myName[12] = "";
 char boardId[5] = "";
 uint8_t myMac[6] = {}, buddyMac[6] = {};
@@ -215,7 +228,7 @@ Banner getBanner(const Buddy &b) {
     snprintf(n.text, z, "Paired!");
     n.bg = TFT_DARKGREEN; n.webBg = "#060";
   } else if (!paired) {
-    snprintf(n.text, z, "Not paired: hold BOOT 2 s on both");
+    snprintf(n.text, z, "Not paired: use the phone page");
     n.bg = TFT_DARKGREY; n.webBg = "#555";
   }
   else if (!b.any) {
@@ -597,16 +610,75 @@ void saveName() {
   server.send(200, "text/plain", "Saved");
 }
 
+// ---------- POWER ----------
+// Nothing below runs again until BOOT is pressed, which restarts the sketch from setup().
+void sleepNow() {
+  while (digitalRead(BTN_BOOT) == LOW) delay(10);   // or the same press would wake it again
+  delay(50);
+  for (int pin : {GPS_POWER_PIN, TFT_BL}) {
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, LOW);
+    gpio_hold_en((gpio_num_t)pin);                  // stay off during sleep
+  }
+  rtc_gpio_pullup_en((gpio_num_t)BTN_BOOT);
+  rtc_gpio_pulldown_dis((gpio_num_t)BTN_BOOT);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BTN_BOOT, 0);
+  esp_deep_sleep_start();
+}
+
+void turnOff() {
+  savedRide = {true, homeSet, homeLat, homeLon, tripM, topKmh, time(nullptr)};
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextDatum(textdatum_t::middle_center);
+  tft.setTextPadding(0);
+  tft.drawString("Off. Let go of the button.", 240, 160, &fonts::Font4);
+  while (digitalRead(BTN_BOOT) == LOW) delay(10);
+  tft.setBrightness(0);
+  tft.sleep();
+  Serial1.end();
+  pinMode(GPS_RX_PIN, INPUT);                       // don't feed the GPS through its data pins
+  pinMode(GPS_TX_PIN, INPUT);
+  if (sdOk) SD.end();
+  esp_now_deinit();
+  WiFi.mode(WIFI_OFF);
+  sleepNow();
+}
+
+void startPower() {
+  pinMode(BTN_BOOT, INPUT_PULLUP);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+    rtc_gpio_deinit((gpio_num_t)BTN_BOOT);
+    pinMode(BTN_BOOT, INPUT_PULLUP);
+    while (millis() < ON_HOLD_MS) {                 // a quick bump of the button doesn't turn it on
+      if (digitalRead(BTN_BOOT) != LOW) { sleepNow(); return; }
+      delay(10);
+    }
+    bootBtn.down = bootBtn.fired = true;            // this press is used up, it must not turn it off again
+    time_t off = time(nullptr) - savedRide.offAt;
+    if (savedRide.valid && off >= 0 && off < KEEP_RIDE_S) {
+      homeSet = savedRide.homeSet; homeLat = savedRide.homeLat; homeLon = savedRide.homeLon;
+      tripM = savedRide.tripM; topKmh = savedRide.topKmh;
+    }
+  }
+  savedRide.valid = false;
+  gpio_hold_dis((gpio_num_t)GPS_POWER_PIN);
+  gpio_hold_dis((gpio_num_t)TFT_BL);
+  pinMode(GPS_POWER_PIN, OUTPUT);
+  gpio_set_drive_capability((gpio_num_t)GPS_POWER_PIN, GPIO_DRIVE_CAP_3);   // strongest setting
+  digitalWrite(GPS_POWER_PIN, HIGH);
+}
+
 // ---------- MAIN ----------
 void setup() {
   Serial.begin(115200);
+  startPower();
   esp_read_mac(myMac, ESP_MAC_WIFI_STA);
   snprintf(boardId, sizeof(boardId), "%02X%02X", myMac[4], myMac[5]);
   prefs.begin("traildash", false);
   snprintf(myName, sizeof(myName), "%s", prefs.getString("name", String("Rider ") + boardId).c_str());
   cleanName(myName);
   paired = prefs.getBytes("buddy", buddyMac, 6) == 6;
-  pinMode(BTN_BOOT, INPUT_PULLUP);
   pinMode(BTN_STOP, INPUT_PULLUP);
   pinMode(BTN_HELP, INPUT_PULLUP);
   pinMode(BTN_VIEW, INPUT_PULLUP);
@@ -642,7 +714,8 @@ void loop() {
   if (pressed(helpBtn, 1000)) helpOn = !helpOn;
   Press view = tapOrHold(viewBtn, 2000);
   if (view == TAP) { screen = (Screen)((screen + 1) % 3); nextDraw = millis(); }
-  if (tapOrHold(bootBtn, 2000) == HOLD || view == HOLD) startPairing();
+  if (view == HOLD) startPairing();
+  if (tapOrHold(bootBtn, OFF_HOLD_MS) == HOLD) { turnOff(); return; }
   updatePairing();
   if (PHONE_VIEW) server.handleClient();
   loadNextTile();
