@@ -1,4 +1,4 @@
-// Sled Trail Dash v5  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v6  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -52,6 +52,8 @@ const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/of
 
 const uint32_t OFF_HOLD_MS = 2000, ON_HOLD_MS = 1000;
 const time_t KEEP_RIDE_S = 6 * 3600;     // back on within 6 hours = same ride (trip, top speed, start point)
+const uint32_t AUTO_OFF_MS = 30 * 60000UL;   // turns itself off after this long with no riding, buttons or phone page
+const uint32_t AUTO_OFF_WARN_MS = 60000;     // warns this long before
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
 const float STOP_KMH = 3, MOVING_KMH = 8;
@@ -151,6 +153,7 @@ bool homeSet = false, tripAnchor = false, headingKnown = false;
 double homeLat, homeLon, lastLat, lastLon;
 float heading = 0, topKmh = 0;
 double tripM = 0;
+uint32_t lastUsed = 0;                // last sign that someone is using the dash
 uint32_t stillSince = 0, nextSend = 0, nextDraw = 0;
 
 // ---------- LOGIC ----------
@@ -222,7 +225,10 @@ Banner getBanner(const Buddy &b) {
   if (b.any && b.p.state == HELP) snprintf(n.text, z, "%s NEEDS HELP%s", b.p.name, b.lost ? " (signal lost)" : "");
   else if (helpOn) snprintf(n.text, z, "SENDING HELP");
   else if (!radioOk) snprintf(n.text, z, "Radio failed");
-  else if (pairing && !pairTail) {
+  else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
+    snprintf(n.text, z, "Turning off soon: tap a button");
+    n.bg = TFT_ORANGE; n.fg = TFT_BLACK; n.webBg = "#fa0"; n.webFg = "#000";
+  } else if (pairing && !pairTail) {
     snprintf(n.text, z, "Pairing: do the same on the other");
     n.bg = TFT_BLUE; n.webBg = "#06c";
   } else if (pairedAt && millis() - pairedAt < 5000) {
@@ -571,6 +577,7 @@ void drawScreen() {
 
 // ---------- PHONE VIEW ----------
 void sendData() {
+  lastUsed = millis();                    // an open phone page keeps the dash on
   Buddy b = getBuddy();
   Banner n = getBanner(b);
   bool fix = haveFix();
@@ -629,13 +636,13 @@ void sleepNow() {
   esp_deep_sleep_start();
 }
 
-void turnOff() {
+void turnOff(const char *message) {
   savedRide = {true, homeSet, homeLat, homeLon, tripM, topKmh, time(nullptr)};
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(0);
-  tft.drawString("Off. Let go of the button.", 240, 160, &fonts::Font4);
+  tft.drawString(message, 240, 160, &fonts::Font4);
   while (digitalRead(BTN_BOOT) == LOW) delay(10);
   tft.setBrightness(0);
   tft.sleep();
@@ -720,7 +727,12 @@ void loop() {
   Press view = tapOrHold(viewBtn, 2000);
   if (view == TAP) { screen = (Screen)((screen + 1) % 3); nextDraw = millis(); }
   if (view == HOLD) startPairing();
-  if (tapOrHold(bootBtn, OFF_HOLD_MS) == HOLD) { turnOff(); return; }
+  if (tapOrHold(bootBtn, OFF_HOLD_MS) == HOLD) { turnOff("Off. Let go of the button."); return; }
+
+  bool button = false;
+  for (int pin : {BTN_BOOT, BTN_VIEW, BTN_STOP, BTN_HELP}) button = button || digitalRead(pin) == LOW;
+  if (button || helpOn || pairing || speedKmh() >= 5) lastUsed = millis();   // never turns off during a HELP call
+  if (millis() - lastUsed >= AUTO_OFF_MS) { turnOff("Off. Hold BOOT to turn on."); return; }
   updatePairing();
   if (PHONE_VIEW) server.handleClient();
   loadNextTile();
