@@ -1,0 +1,36 @@
+name: Build firmware
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rider: [Max, Buddy]
+        psram: [octal, quad]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install boards and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          arduino-cli lib install TinyGPSPlus LovyanGFX
+      - name: Compile
+        run: |
+          set -o pipefail
+          sed -i 's/^const char MY_NAME\[12\] = "Max";/const char MY_NAME[12] = "${{ matrix.rider }}";/' sled_trail_dash_v2/sled_trail_dash_v2.ino
+          grep -q 'MY_NAME\[12\] = "${{ matrix.rider }}"' sled_trail_dash_v2/sled_trail_dash_v2.ino
+          psram=$([ "${{ matrix.psram }}" = octal ] && echo opi || echo enabled)
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=$psram" --output-dir out sled_trail_dash_v2 2>&1 | tee build.log
+          mkdir fw
+          name=$(echo "${{ matrix.rider }}" | tr A-Z a-z)
+          cp out/*.merged.bin "fw/sled_trail_dash_v2_${name}_${{ matrix.psram }}.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.rider }}-${{ matrix.psram }}
+          path: fw/*.bin
