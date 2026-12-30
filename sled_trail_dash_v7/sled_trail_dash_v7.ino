@@ -1,4 +1,4 @@
-// Sled Trail Dash v6  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v7  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -43,6 +43,7 @@ const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
 const int GPS_POWER_PIN = 21;            // GPS VCC goes here: on with the dash, off with the dash
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
+const int POWER_HOLD_PIN = 17;           // drives the optional power switch: high = stay on, low = cut all power
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide, hold 2 s = pair
@@ -138,6 +139,8 @@ Screen screen = DASH;
 bool sdOk = false, mapMem = false;
 uint32_t rxCount = 0;
 Preferences prefs;
+Ride flashRide;                       // ride from before a full power cut
+bool flashRidePending = false;
 RTC_DATA_ATTR Ride savedRide;             // survives while "off", lost if the battery is unplugged
 char myName[12] = "";
 char boardId[5] = "";
@@ -188,8 +191,30 @@ void cleanName(char *n) {
     if (*c < 32 || *c > 126 || *c == '"' || *c == '\\') *c = '?';
 }
 
+// UTC seconds from the GPS, or 0 if it doesn't know the date yet.
+int64_t gpsTime() {
+  if (!gps.date.isValid() || !gps.time.isValid() || gps.date.year() < 2026) return 0;
+  int y = gps.date.year(), m = gps.date.month();
+  if (m <= 2) { y--; m += 12; }
+  int64_t days = 365LL * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + gps.date.day() - 719469;
+  return days * 86400 + gps.time.hour() * 3600 + gps.time.minute() * 60 + gps.time.second();
+}
+
+// After a full power cut the ESP32 has no clock, so wait for GPS time to see if it's still the same ride.
+void restoreFlashRide() {
+  int64_t now = gpsTime();
+  if (!flashRidePending || !now) return;
+  flashRidePending = false;
+  prefs.remove("ride");
+  if (now < flashRide.offAt || now - flashRide.offAt >= KEEP_RIDE_S) return;
+  if (flashRide.homeSet) { homeSet = true; homeLat = flashRide.homeLat; homeLon = flashRide.homeLon; }
+  tripM += flashRide.tripM;
+  if (flashRide.topKmh > topKmh) topKmh = flashRide.topKmh;
+}
+
 void onNewFix() {
   if (!haveFix() || !gps.hdop.isValid() || gps.hdop.hdop() > 5) return;
+  restoreFlashRide();
   double lat = gps.location.lat(), lon = gps.location.lng();
   float v = speedKmh();
   if (!homeSet && gps.hdop.hdop() < 3) { homeLat = lat; homeLon = lon; homeSet = true; }
@@ -625,7 +650,7 @@ void rgbOff() { rgbLedWrite(RGB_LED_PIN, 0, 0, 0); }
 void sleepNow() {
   while (digitalRead(BTN_BOOT) == LOW) delay(10);   // or the same press would wake it again
   delay(50);
-  for (int pin : {GPS_POWER_PIN, TFT_BL}) {
+  for (int pin : {GPS_POWER_PIN, TFT_BL, POWER_HOLD_PIN}) {   // with the power switch fitted, everything dies at the last one
     pinMode(pin, OUTPUT);
     digitalWrite(pin, LOW);
     gpio_hold_en((gpio_num_t)pin);                  // stay off during sleep
@@ -638,6 +663,12 @@ void sleepNow() {
 
 void turnOff(const char *message) {
   savedRide = {true, homeSet, homeLat, homeLon, tripM, topKmh, time(nullptr)};
+  int64_t utc = gpsTime();
+  if (utc) {                                        // a copy in flash, in case the power is really cut
+    Ride copy = savedRide;
+    copy.offAt = utc;
+    prefs.putBytes("ride", &copy, sizeof(copy));
+  }
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextDatum(textdatum_t::middle_center);
@@ -657,8 +688,13 @@ void turnOff(const char *message) {
 }
 
 void startPower() {
+  bool wake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  if (!wake) {                                      // power was just applied: hold the switch on right away
+    pinMode(POWER_HOLD_PIN, OUTPUT);
+    digitalWrite(POWER_HOLD_PIN, HIGH);
+  }
   pinMode(BTN_BOOT, INPUT_PULLUP);
-  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+  if (wake) {
     rtc_gpio_deinit((gpio_num_t)BTN_BOOT);
     pinMode(BTN_BOOT, INPUT_PULLUP);
     while (millis() < ON_HOLD_MS) {                 // a quick bump of the button doesn't turn it on
@@ -673,6 +709,9 @@ void startPower() {
     }
   }
   savedRide.valid = false;
+  gpio_hold_dis((gpio_num_t)POWER_HOLD_PIN);
+  pinMode(POWER_HOLD_PIN, OUTPUT);
+  digitalWrite(POWER_HOLD_PIN, HIGH);
   gpio_hold_dis((gpio_num_t)GPS_POWER_PIN);
   gpio_hold_dis((gpio_num_t)TFT_BL);
   pinMode(GPS_POWER_PIN, OUTPUT);
@@ -690,6 +729,8 @@ void setup() {
   prefs.begin("traildash", false);
   snprintf(myName, sizeof(myName), "%s", prefs.getString("name", String("Rider ") + boardId).c_str());
   cleanName(myName);
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) prefs.remove("ride");   // sleep kept its own copy
+  else flashRidePending = prefs.getBytes("ride", &flashRide, sizeof(flashRide)) == sizeof(flashRide);
   paired = prefs.getBytes("buddy", buddyMac, 6) == 6;
   pinMode(BTN_STOP, INPUT_PULLUP);
   pinMode(BTN_HELP, INPUT_PULLUP);

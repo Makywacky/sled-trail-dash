@@ -23,9 +23,9 @@ jobs:
         run: |
           set -o pipefail
           psram=$([ "${{ matrix.psram }}" = octal ] && echo opi || echo enabled)
-          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=$psram" --output-dir out sled_trail_dash_v6 2>&1 | tee build.log
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=huge_app,PSRAM=$psram" --output-dir out sled_trail_dash_v7 2>&1 | tee build.log
           mkdir fw
-          cp out/*.merged.bin "fw/sled_trail_dash_v6_${{ matrix.psram }}.bin"
+          cp out/*.merged.bin "fw/sled_trail_dash_v7_${{ matrix.psram }}.bin"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.psram }}
