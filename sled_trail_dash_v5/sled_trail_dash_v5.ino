@@ -1,7 +1,7 @@
-// Sled Trail Dash v4  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v5  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
-// Versions 3 and 4 can talk to each other, but not to version 1 or 2.
+// Versions 3 and up can talk to each other, but not to version 1 or 2.
 //
 // Power: hold BOOT 2 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
 // The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
@@ -42,6 +42,7 @@ const char PHONE_PASSWORD[] = "sledtrail"; // at least 8 characters; change it
 const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
 const int GPS_POWER_PIN = 21;            // GPS VCC goes here: on with the dash, off with the dash
+const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = dash > map close > map wide, hold 2 s = pair
@@ -611,6 +612,8 @@ void saveName() {
 }
 
 // ---------- POWER ----------
+void rgbOff() { rgbLedWrite(RGB_LED_PIN, 0, 0, 0); }
+
 // Nothing below runs again until BOOT is pressed, which restarts the sketch from setup().
 void sleepNow() {
   while (digitalRead(BTN_BOOT) == LOW) delay(10);   // or the same press would wake it again
@@ -636,6 +639,7 @@ void turnOff() {
   while (digitalRead(BTN_BOOT) == LOW) delay(10);
   tft.setBrightness(0);
   tft.sleep();
+  rgbOff();
   Serial1.end();
   pinMode(GPS_RX_PIN, INPUT);                       // don't feed the GPS through its data pins
   pinMode(GPS_TX_PIN, INPUT);
@@ -667,6 +671,7 @@ void startPower() {
   pinMode(GPS_POWER_PIN, OUTPUT);
   gpio_set_drive_capability((gpio_num_t)GPS_POWER_PIN, GPIO_DRIVE_CAP_3);   // strongest setting
   digitalWrite(GPS_POWER_PIN, HIGH);
+  rgbOff();
 }
 
 // ---------- MAIN ----------
