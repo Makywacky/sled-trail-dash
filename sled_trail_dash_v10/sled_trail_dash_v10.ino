@@ -1,4 +1,4 @@
-// Sled Trail Dash v9  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v10  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -7,7 +7,7 @@
 // The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus and LovyanGFX.
-//   Tools > Partition Scheme: one with 3 MB for the app, e.g. "Huge APP"
+//   Tools > Partition Scheme: "Minimal SPIFFS", which has the two app slots Wi-Fi updates need
 //   Tools > PSRAM: turn it on (the map needs it; everything else works without)
 //
 // Phone view: join the Wi-Fi network "TrailDash-XXXX" (XXXX = the board's ID), then open http://192.168.4.1
@@ -24,6 +24,7 @@
 #include <driver/gpio.h>
 #include <time.h>
 #include <WebServer.h>
+#include <Update.h>
 #include <SPI.h>
 #include <SD.h>
 #include <TinyGPSPlus.h>
@@ -32,6 +33,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
+#define VERSION "v10"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -583,7 +585,7 @@ void sendData() {
   static char j[1100];
   snprintf(j, sizeof(j),
     "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
-    "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{"
+    "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{\"Version\":\"" VERSION "\","
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
@@ -593,6 +595,41 @@ void sendData() {
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
     power / 4.0, sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   server.send(200, "application/json", j);
+}
+
+// ---------- UPDATE OVER WI-FI ----------
+// The new firmware goes in the spare slot. The dash only switches to it once the whole file
+// has arrived and checked out, so a dropped connection leaves the current version running.
+String updateError;
+
+void updateChunk() {
+  HTTPUpload &u = server.upload();
+  lastUsed = millis();
+  if (u.status == UPLOAD_FILE_START) {
+    updateError = "";
+    if (speedKmh() >= 5) updateError = "Stop riding first";
+    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) updateError = Update.errorString();
+  } else if (u.status == UPLOAD_FILE_WRITE) {
+    if (updateError.length() == 0 && Update.write(u.buf, u.currentSize) != u.currentSize) {
+      updateError = Update.errorString();
+      Update.abort();
+    }
+  } else if (u.status == UPLOAD_FILE_END) {
+    if (updateError.length() == 0 && !Update.end(true)) updateError = Update.errorString();
+  } else if (u.status == UPLOAD_FILE_ABORTED) {
+    updateError = "Upload was cut off";
+    Update.abort();
+  }
+}
+
+void updateDone() {
+  if (updateError.length()) {
+    server.send(500, "text/plain", String("Update failed: ") + updateError);
+    return;
+  }
+  server.send(200, "text/plain", "Updated. Restarting now");
+  delay(1000);
+  ESP.restart();
 }
 
 void saveName() {
@@ -695,6 +732,7 @@ void setup() {
     server.on("/", []() { server.send(200, "text/html", PAGE); });
     server.on("/data", sendData);
     server.on("/name", HTTP_POST, saveName);
+    server.on("/update", HTTP_POST, updateDone, updateChunk);
     server.on("/pair", HTTP_POST, []() { startPairing(); server.send(200, "text/plain", "Pairing"); });
     server.begin();
   }

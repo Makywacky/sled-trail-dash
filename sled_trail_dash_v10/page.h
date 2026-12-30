@@ -14,11 +14,20 @@ input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #555;b
 <div id=b>Connecting</div>
 <details><summary>Settings and debug</summary>
 <p><input id=nm maxlength=11 aria-label="Your name" placeholder="Your name"> <button onclick="post('/name',$('nm').value)">Save name</button></p>
-<p><button onclick="post('/pair','')">Pair with Rider 2</button></p><p id=msg></p><pre id=dbg></pre></details><script>
+<p><button onclick="post('/pair','')">Pair with Rider 2</button></p><p><label for=fw>Update over Wi-Fi: pick the file ending in _update.bin</label></p><p><input id=fw type=file accept=".bin,application/octet-stream" style="width:14em"> <button id=up onclick="update()">Update</button></p><p id=msg role=status></p><pre id=dbg></pre></details><script>
 const $=i=>document.getElementById(i),dist=m=>m<1000?m+' m':(m/1000).toFixed(1)+' km',P=Math.PI/180;
 const esc=t=>t.replace(/[&<>]/g,c=>'&#'+c.charCodeAt(0)+';');
 let named=false,want=0,shown=0,known=false,last='';
 async function post(u,b){try{const r=await fetch(u,{method:'POST',headers:{'Content-Type':'text/plain'},body:b});$('msg').textContent=await r.text()}catch(e){$('msg').textContent='That did not go through, try again'}}
+function update(){
+ const f=$('fw').files[0],say=t=>$('msg').textContent=t;
+ if(!f)return say('Pick a file first');
+ if(f.size>1966080)return say('That is the full file for the cable. Pick the one ending in _update.bin');
+ const d=new FormData(),x=new XMLHttpRequest();d.append('fw',f);$('up').disabled=true;say('Starting');
+ x.upload.onprogress=e=>say('Updating '+Math.round(e.loaded/e.total*100)+'%. Stay close and keep this page open');
+ x.onload=()=>{$('up').disabled=false;say(x.status==200?'Updated. The dash is restarting. Rejoin its Wi-Fi and reload this page':x.responseText)};
+ x.onerror=()=>{$('up').disabled=false;say('The connection dropped. Reload and check the version below. If it has not changed, try again')};
+ x.open('POST','/update');x.send(d)}
 function compass(){
  const gap=((want-shown)%360+540)%360-180;shown+=gap*.12;
  const key=shown.toFixed(1)+known;if(key!==last){last=key;
