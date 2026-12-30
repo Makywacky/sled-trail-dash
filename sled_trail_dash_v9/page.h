@@ -10,11 +10,11 @@ svg{display:block;width:100%}text{fill:#fff;text-anchor:middle;font-family:syste
 details{padding:14px}summary{padding:6px 0;color:#bbb}pre{font-size:14px;color:#bbb;white-space:pre-wrap}
 input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #555;background:#222;color:#fff}input{width:9em}</style></head><body>
 <svg id=c viewBox="0 0 480 84" role=img aria-label="Direction of travel"></svg>
-<div id=main><div><div id=s>--</div><div id=u>km/h</div></div><svg id=g viewBox="-100 -100 200 200" role=img aria-label="Buddy and start point around you"></svg></div>
+<div id=main><div><div id=s>--</div><div id=u>km/h</div></div><svg id=g viewBox="-100 -100 200 200" role=img aria-label="Rider 2 and start point around you"></svg></div>
 <div id=b>Connecting</div>
 <details><summary>Settings and debug</summary>
-<p><input id=nm maxlength=11 aria-label="Your name"> <button onclick="post('/name',$('nm').value)">Save name</button></p>
-<p><button onclick="post('/pair','')">Pair with buddy</button></p><p id=msg></p><pre id=dbg></pre></details><script>
+<p><input id=nm maxlength=11 aria-label="Your name" placeholder="Your name"> <button onclick="post('/name',$('nm').value)">Save name</button></p>
+<p><button onclick="post('/pair','')">Pair with Rider 2</button></p><p id=msg></p><pre id=dbg></pre></details><script>
 const $=i=>document.getElementById(i),dist=m=>m<1000?m+' m':(m/1000).toFixed(1)+' km',P=Math.PI/180;
 const esc=t=>t.replace(/[&<>]/g,c=>'&#'+c.charCodeAt(0)+';');
 let named=false,want=0,shown=0,known=false,last='';

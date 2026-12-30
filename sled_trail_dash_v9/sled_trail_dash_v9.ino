@@ -1,4 +1,4 @@
-// Sled Trail Dash v8  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v9  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -238,7 +238,7 @@ Banner getBanner(const Buddy &b) {
     n.bg = TFT_DARKGREY; n.webBg = "#555";
   }
   else if (!b.any) {
-    snprintf(n.text, z, "Waiting for buddy");
+    snprintf(n.text, z, "Waiting for Rider 2");
     n.bg = TFT_DARKGREY; n.webBg = "#555";
   } else if (b.lost) {
     if (b.age < 60000) snprintf(n.text, z, "%s: signal lost", b.p.name);
@@ -248,7 +248,7 @@ Banner getBanner(const Buddy &b) {
     snprintf(n.text, z, "%s stopped", b.p.name);
     n.bg = TFT_YELLOW; n.fg = TFT_BLACK; n.webBg = "#ff0"; n.webFg = "#000";
   } else {
-    snprintf(n.text, z, "%s riding, %d km/h", b.p.name, b.p.kmh10 / 10);
+    snprintf(n.text, z, "%s: %d km/h", b.p.name, b.p.kmh10 / 10);
     n.bg = TFT_DARKGREEN; n.webBg = "#060";
   }
   return n;
@@ -271,6 +271,7 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (p.magic != MAGIC || p.state > HELP) return;
   p.name[sizeof(p.name) - 1] = 0;
   cleanName(p.name);
+  if (!p.name[0]) strcpy(p.name, "Rider 2");       // they haven't set a name
   portENTER_CRITICAL(&mux);
   if (paired && !memcmp(info->src_addr, buddyMac, 6)) {   // only our own buddy
     rxPacket = p; rxAt = millis(); rxAny = true; rxCount++;
@@ -584,7 +585,7 @@ void sendData() {
     "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
     "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{"
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
-    "\"Buddy position\":\"%.6f, %.6f\",\"Buddy packets\":%lu,\"Last packet (ms ago)\":%ld,"
+    "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
     myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, (int)heading, bm, bd, sm, sd,
@@ -597,7 +598,6 @@ void sendData() {
 void saveName() {
   String s = server.arg("plain");
   s.trim();
-  if (s.length() == 0) { server.send(400, "text/plain", "Type a name first"); return; }
   snprintf(myName, sizeof(myName), "%s", s.c_str());
   cleanName(myName);
   prefs.putString("name", myName);
@@ -674,7 +674,7 @@ void setup() {
   esp_read_mac(myMac, ESP_MAC_WIFI_STA);
   snprintf(boardId, sizeof(boardId), "%02X%02X", myMac[4], myMac[5]);
   prefs.begin("traildash", false);
-  snprintf(myName, sizeof(myName), "%s", prefs.getString("name", String("Rider ") + boardId).c_str());
+  snprintf(myName, sizeof(myName), "%s", prefs.getString("name", "").c_str());
   cleanName(myName);
   paired = prefs.getBytes("buddy", buddyMac, 6) == 6;
   pinMode(BTN_STOP, INPUT_PULLUP);
