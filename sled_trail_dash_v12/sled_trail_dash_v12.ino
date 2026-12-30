@@ -1,12 +1,12 @@
-// Sled Trail Dash v11  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v12  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
 //
 // Power: hold BOOT 2 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
-// The board's 3.3 V pin stays live in deep sleep, so power the GPS from a GPS_POWER_PINS pin instead.
+// The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
 //
-// Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus and LovyanGFX.
+// Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus, LovyanGFX and U8g2.
 //   Tools > Partition Scheme: "Minimal SPIFFS", which has the two app slots Wi-Fi updates need
 //   Tools > PSRAM: turn it on (the map needs it; everything else works without)
 //
@@ -30,10 +30,12 @@
 #include <TinyGPSPlus.h>
 #define LGFX_USE_V1
 #include <LovyanGFX.hpp>
+#include <Wire.h>
+#include <U8g2lib.h>
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v11"
+#define VERSION "v12"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -43,12 +45,13 @@ const char PHONE_PASSWORD[] = "sledtrail"; // at least 8 characters; change it
 
 const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
-const int GPS_POWER_PINS[] = {1, 2};      // GPS VCC goes to either one: on with the dash, off with the dash
+const int GPS_POWER_PIN = 1;             // GPS VCC goes here: on with the dash, off with the dash
+const int OLED_SDA = 42, OLED_SCL = 41;  // optional 0.96" SSD1306 OLED, powered from 3.3 V
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = zoom in/out, hold 2 s = pair
-const int BTN_BOOT = 0;                  // the BOOT button already on the board: power on/off
+const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold = power on/off, tap = next OLED page
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
 
@@ -120,6 +123,10 @@ public:
 
 // ---------- STATE ----------
 LGFX tft;
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
+bool oledOk = false;
+int oledPage = 0;                     // 0 everything, 1 speed, 2 heading, 3 satellites
+uint32_t nextOled = 0;
 LGFX_Sprite compass(&tft), mapView(&tft);
 LGFX_Sprite tileImg[9];          // 3x3 tile cache in PSRAM
 Tile tileInfo[9];
@@ -435,6 +442,67 @@ void drawSpeed() {
   tft.drawString("km/h", 118, 254, &fonts::Font4);
 }
 
+// ---------- SMALL OLED ----------
+void startOled() {
+  Wire.begin(OLED_SDA, OLED_SCL);
+  for (uint8_t address : {0x3C, 0x3D}) {          // the two addresses these screens use
+    Wire.beginTransmission(address);
+    if (Wire.endTransmission() != 0) continue;
+    oled.setI2CAddress(address * 2);
+    oled.setBusClock(400000);
+    oledOk = oled.begin();
+    return;
+  }
+}
+
+void oledCentre(const char *text, int y, const uint8_t *font) {
+  oled.setFont(font);
+  oled.drawStr((128 - oled.getStrWidth(text)) / 2, y, text);
+}
+
+void drawOled() {
+  if (!oledOk) return;
+  static const char *NAMES[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+  const char *dir = headingKnown ? NAMES[(int)lroundf(heading / 45) % 8] : "--";
+  bool fix = haveFix();
+  int sats = (int)gps.satellites.value();
+  char speed[8], t[24];
+  if (fix) snprintf(speed, sizeof(speed), "%d", (int)lroundf(speedKmh())); else strcpy(speed, "--");
+  Buddy b = getBuddy();
+  oled.clearBuffer();
+  if (b.any && b.p.state == HELP) {                // more important than any page
+    oledCentre(b.p.name, 26, u8g2_font_helvB14_tr);
+    oledCentre("NEEDS HELP", 50, u8g2_font_helvB14_tr);
+  } else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
+    oledCentre("Turning off", 28, u8g2_font_helvB14_tr);
+    oledCentre("Tap BOOT to stay on", 50, u8g2_font_helvR08_tr);
+  } else if (oledPage == 1) {
+    oledCentre(speed, 50, u8g2_font_logisoso50_tn);
+    oledCentre("km/h", 63, u8g2_font_helvR08_tr);
+  } else if (oledPage == 2) {
+    oledCentre(dir, 34, u8g2_font_helvB24_tr);
+    if (headingKnown) snprintf(t, sizeof(t), "%d degrees", (int)lroundf(heading) % 360);
+    else strcpy(t, "Ride to set it");
+    oledCentre(t, 58, u8g2_font_helvR10_tr);
+  } else if (oledPage == 3) {
+    snprintf(t, sizeof(t), "%d", sats);
+    oledCentre(t, 34, u8g2_font_logisoso32_tn);
+    oledCentre("satellites", 48, u8g2_font_helvR08_tr);
+    oledCentre(fix ? "GPS locked" : "Searching", 62, u8g2_font_helvR08_tr);
+  } else {
+    oled.setFont(u8g2_font_logisoso32_tn);
+    oled.drawStr(0, 40, speed);
+    oled.setFont(u8g2_font_helvR10_tr);
+    oled.drawStr(0, 60, "km/h");
+    snprintf(t, sizeof(t), "%d sats", sats);
+    oled.drawStr(76, 40, t);
+    oled.drawStr(76, 60, fix ? "GPS OK" : "No fix");
+    oled.setFont(u8g2_font_helvB14_tr);
+    oled.drawStr(76, 20, dir);
+  }
+  oled.sendBuffer();
+}
+
 // ---------- MAP ----------
 // Standard web map maths: position to pixels in a world 256 * 2^zoom pixels wide.
 double mapX(double lon, int z) { return (lon + 180) / 360 * 256.0 * (1 << z); }
@@ -588,12 +656,12 @@ void sendData() {
     "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{\"Version\":\"" VERSION "\","
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
-    "\"Radio limit (dBm)\":%.1f,\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
+    "\"Radio limit (dBm)\":%.1f,\"OLED\":\"%s\",\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
     myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, (int)heading, bm, bd, sm, sd,
     (int)gps.satellites.value(), (double)gps.hdop.hdop(), (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
-    power / 4.0, sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
+    power / 4.0, oledOk ? "OK" : "not found", sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   server.send(200, "application/json", j);
 }
 
@@ -648,7 +716,7 @@ void rgbOff() { rgbLedWrite(RGB_LED_PIN, 0, 0, 0); }
 void sleepNow() {
   while (digitalRead(BTN_BOOT) == LOW) delay(10);   // or the same press would wake it again
   delay(50);
-  for (int pin : {GPS_POWER_PINS[0], GPS_POWER_PINS[1], TFT_BL}) {
+  for (int pin : {GPS_POWER_PIN, TFT_BL}) {
     pinMode(pin, OUTPUT);
     digitalWrite(pin, LOW);
     gpio_hold_en((gpio_num_t)pin);                  // stay off during sleep
@@ -666,9 +734,11 @@ void turnOff(const char *message) {
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(0);
   tft.drawString(message, 240, 160, &fonts::Font4);
+  if (oledOk) { oled.clearBuffer(); oledCentre("Off", 38, u8g2_font_helvB14_tr); oled.sendBuffer(); }
   while (digitalRead(BTN_BOOT) == LOW) delay(10);
   tft.setBrightness(0);
   tft.sleep();
+  if (oledOk) oled.setPowerSave(1);                 // the OLED stays off while the ESP32 sleeps
   rgbOff();
   Serial1.end();
   pinMode(GPS_RX_PIN, INPUT);                       // don't feed the GPS through its data pins
@@ -697,12 +767,10 @@ void startPower() {
   }
   savedRide.valid = false;
   gpio_hold_dis((gpio_num_t)TFT_BL);
-  for (int pin : GPS_POWER_PINS) {
-    gpio_hold_dis((gpio_num_t)pin);
-    pinMode(pin, OUTPUT);
-    gpio_set_drive_capability((gpio_num_t)pin, GPIO_DRIVE_CAP_3);   // strongest setting
-    digitalWrite(pin, HIGH);
-  }
+  gpio_hold_dis((gpio_num_t)GPS_POWER_PIN);
+  pinMode(GPS_POWER_PIN, OUTPUT);
+  gpio_set_drive_capability((gpio_num_t)GPS_POWER_PIN, GPIO_DRIVE_CAP_3);   // strongest setting
+  digitalWrite(GPS_POWER_PIN, HIGH);
   rgbOff();
 }
 
@@ -728,6 +796,7 @@ void setup() {
   bool psram = psramFound();
   compass.setColorDepth(psram ? 16 : 8); compass.setPsram(psram); compass.createSprite(480, COMPASS_H);
   mapView.setColorDepth(psram ? 16 : 8); mapView.setPsram(psram); mapView.createSprite(VIEW_W, VIEW_H);
+  startOled();
   startMap();
   radioOk = startRadio();
   if (PHONE_VIEW) {
@@ -754,7 +823,9 @@ void loop() {
   Press view = tapOrHold(viewBtn, 2000);
   if (view == TAP) { zoomedOut = !zoomedOut; nextDraw = millis(); }
   if (view == HOLD) startPairing();
-  if (tapOrHold(bootBtn, OFF_HOLD_MS) == HOLD) { turnOff("Off. Let go of the button."); return; }
+  Press boot = tapOrHold(bootBtn, OFF_HOLD_MS);
+  if (boot == HOLD) { turnOff("Off. Let go of the button."); return; }
+  if (boot == TAP) { oledPage = (oledPage + 1) % 4; nextOled = millis(); }
 
   bool button = false;
   for (int pin : {BTN_BOOT, BTN_VIEW, BTN_STOP, BTN_HELP}) button = button || digitalRead(pin) == LOW;
@@ -769,6 +840,7 @@ void loop() {
     sendPacket();
     nextSend = now + 900 + random(200);   // jitter so the two boards don't collide
   }
+  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + 250; }
   if ((int32_t)(now - nextCompass) >= 0) { glideCompass(); drawCompass(); nextCompass = now + 100; }
   if ((int32_t)(now - nextDraw) >= 0) { drawScreen(); nextDraw = now + 250; }
 }

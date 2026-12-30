@@ -18,15 +18,15 @@ jobs:
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
-          arduino-cli lib install TinyGPSPlus LovyanGFX
+          arduino-cli lib install TinyGPSPlus LovyanGFX U8g2
       - name: Compile
         run: |
           set -o pipefail
           psram=$([ "${{ matrix.psram }}" = octal ] && echo opi || echo enabled)
-          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=$psram" --output-dir out sled_trail_dash_v11 2>&1 | tee build.log
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=4M,PartitionScheme=min_spiffs,PSRAM=$psram" --output-dir out sled_trail_dash_v12 2>&1 | tee build.log
           mkdir fw
-          cp out/*.merged.bin "fw/sled_trail_dash_v11_${{ matrix.psram }}_cable.bin"
-          cp out/sled_trail_dash_v11.ino.bin "fw/sled_trail_dash_v11_${{ matrix.psram }}_update.bin"
+          cp out/*.merged.bin "fw/sled_trail_dash_v12_${{ matrix.psram }}_cable.bin"
+          cp out/sled_trail_dash_v12.ino.bin "fw/sled_trail_dash_v12_${{ matrix.psram }}_update.bin"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.psram }}
