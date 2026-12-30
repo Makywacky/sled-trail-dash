@@ -5,7 +5,6 @@ Every push builds the firmware into the `firmware` branch. Flash a `.bin` at add
 
 Every board gets the same firmware. Pair two from the phone page, or by holding View for 2 seconds on both.
 Hold BOOT 2 seconds to turn off, 1 second to turn on. It turns itself off after 30 idle minutes.
-GPIO 17 drives an optional power switch: high while on, low to cut all power.
 Flashing the full file clears the saved name and pairing.
 
 - `octal`: modules marked R8 (8 MB octal PSRAM), map works
