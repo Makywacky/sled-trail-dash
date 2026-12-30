@@ -1,4 +1,4 @@
-// Sled Trail Dash v15  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v16  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v15"
+#define VERSION "v16"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -655,10 +655,11 @@ void drawOled() {
     oledCentre(speed, 50, u8g2_font_logisoso50_tn);
     oledCentre("km/h", 63, u8g2_font_helvR08_tr);
   } else if (oledPage == 3) {
-    oledCentre(dir, 34, u8g2_font_helvB24_tr);
+    oledCentre("Heading", 9, u8g2_font_helvR08_tr);
+    oledCentre(dir, 41, u8g2_font_helvB24_tr);
     if (headingKnown) snprintf(t, sizeof(t), "%d degrees", (int)lroundf(heading) % 360);
-    else strcpy(t, "Ride to set it");
-    oledCentre(t, 58, u8g2_font_helvR10_tr);
+    else strcpy(t, fix ? "Start moving" : "Waiting for GPS");
+    oledCentre(t, 60, u8g2_font_helvR10_tr);
   } else if (oledPage == 4) {
     // A bar per satellite, strongest first: solid = in use, outline = heard but not locked
     int heard = satsHeard();
