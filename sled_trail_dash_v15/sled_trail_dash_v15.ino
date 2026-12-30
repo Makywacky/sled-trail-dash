@@ -1,4 +1,4 @@
-// Sled Trail Dash v14  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v15  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v14"
+#define VERSION "v15"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -60,6 +60,7 @@ const time_t KEEP_RIDE_S = 6 * 3600;     // back on within 6 hours = same ride (
 const uint32_t AUTO_OFF_MS = 30 * 60000UL;   // turns itself off after this long with no riding, buttons or phone page
 const uint32_t AUTO_OFF_WARN_MS = 60000;     // warns this long before
 const float OLED_OFF_KMH = 10, OLED_ON_KMH = 5;   // the OLED goes dark while you ride
+const uint32_t OLED_REDRAW_MS = 100;     // 10 times a second
 const uint32_t OLED_PEEK_MS = 10000;     // a BOOT tap lights it this long while riding
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
@@ -1054,7 +1055,7 @@ void loop() {
     sendPacket();
     nextSend = now + 900 + random(200);   // jitter so the two boards don't collide
   }
-  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + (offHeld() ? 100 : 250); }
+  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + OLED_REDRAW_MS; }
   if ((int32_t)(now - nextCompass) >= 0) { glideCompass(); drawCompass(); nextCompass = now + 100; }
   if ((int32_t)(now - nextDraw) >= 0) { drawScreen(); nextDraw = now + 250; }
 }
