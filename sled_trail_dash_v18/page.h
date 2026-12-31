@@ -11,7 +11,7 @@ details{padding:14px}summary{padding:6px 0;color:#bbb}pre{font-size:14px;color:#
 input,button{font:inherit;padding:10px;border-radius:8px;border:1px solid #555;background:#222;color:#fff}input{width:9em}.k{font-size:14px;color:#bbb}.q{display:flex;align-items:center;gap:8px;margin:5px 0;font-size:15px}.q>span:first-child{width:6.6em}.q>span:last-child{width:5.6em;color:#bbb}
 .t{flex:1;height:14px;background:#1a1a1a}.t i{display:block;height:14px;box-sizing:border-box;border:2px solid #fa0}.t .u{background:#0c0;border-color:#0c0}</style></head><body>
 <svg id=c viewBox="0 0 480 84" role=img aria-label="Direction of travel"></svg>
-<div id=main><div><div id=s>--</div><div id=u>km/h</div></div><svg id=g viewBox="-100 -100 200 200" role=img aria-label="Rider 2 and start point around you"></svg></div>
+<div id=main><div><div id=s>--</div><div id=u>km/h</div><div id=bt></div></div><svg id=g viewBox="-100 -100 200 200" role=img aria-label="Rider 2 and start point around you"></svg></div>
 <div id=b>Connecting</div>
 <details id=sd><summary>Satellites, live</summary><p id=sn role=status>Listening</p><div id=sl></div>
 <p class=k>Solid green: in use. Outline: heard, but not locked. Above 30 is a good signal, below 20 is usually too weak.</p></details>
@@ -61,6 +61,7 @@ async function tick(){try{
  const j=await(await fetch('/data',{signal:c.signal,cache:'no-store'})).json();clearTimeout(k);
  if(!named){$('nm').value=j.name;named=true}
  $('b').textContent=j.banner;$('b').style.background=j.bg;$('b').style.color=j.fg;
+ $('bt').textContent=j.batt<0?'':'Battery '+j.batt+'%';$('bt').style.color=j.battLow?'#fa0':'#bbb';
  $('s').textContent=j.fix?j.kmh:'--';want=j.hdg;known=!!j.hdgOk;gps(j);
  $('dbg').textContent=Object.entries({'Top speed':j.top+' km/h','Trip':j.trip+' km','Altitude':j.fix?j.alt+' m':'--',...j.debug}).map(([k,v])=>k+': '+v).join('\n');
 }catch(e){$('b').textContent='No connection to the dash';$('b').style.background='#a00';$('b').style.color='#fff'}

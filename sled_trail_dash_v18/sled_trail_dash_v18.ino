@@ -1,4 +1,4 @@
-// Sled Trail Dash v17  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v18  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v17"
+#define VERSION "v18"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -48,6 +48,8 @@ const int GPS_TX_PIN = 39;               // module RX goes here
 // Optional P-channel MOSFET for the GPS: source to 3.3 V, drain to GPS VCC, gate here, 100k from gate to source.
 // Low = GPS on, high = GPS off. Without the MOSFET, wire GPS VCC to 3.3 V and leave this pin empty.
 const int GPS_POWER_PIN = 1;
+const int BATTERY_PIN = 2;               // middle of two equal resistors (100k) from battery + to GND
+const float BATTERY_LOW_V = 3.5, BATTERY_EMPTY_V = 3.3;
 const int OLED_SDA = 42, OLED_SCL = 41;  // optional 0.96" SSD1306 OLED, powered from 3.3 V
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
@@ -160,6 +162,9 @@ const int MAX_SATS = 48;
 Sat satList[MAX_SATS];
 int satCount = 0;
 Preferences prefs;
+bool batteryFitted = false;           // are the two battery resistors there?
+float batteryV = 0;
+uint32_t batteryNext = 0, batteryEmptySince = 0;
 RTC_DATA_ATTR Ride savedRide;             // survives while "off", lost if the battery is unplugged
 char myName[12] = "";
 char boardId[5] = "";
@@ -177,6 +182,52 @@ float heading = 0, topKmh = 0;
 double tripM = 0;
 uint32_t lastUsed = 0;                // last sign that someone is using the dash
 uint32_t stillSince = 0, nextSend = 0, nextDraw = 0, nextCompass = 0;
+
+// ---------- BATTERY ----------
+// With nothing wired, the pin floats and reads nonsense, which must never switch the dash off. So push the
+// pin low, then high: with the resistors fitted it springs back to the same voltage both times.
+void findBattery() {
+  int seen[2];
+  for (int level = 0; level < 2; level++) {
+    pinMode(BATTERY_PIN, OUTPUT);
+    digitalWrite(BATTERY_PIN, level);
+    delay(2);
+    pinMode(BATTERY_PIN, INPUT);
+    delay(5);
+    seen[level] = analogReadMilliVolts(BATTERY_PIN);
+  }
+  batteryFitted = abs(seen[0] - seen[1]) < 150 && seen[0] > 1250 && seen[0] < 2250;
+}
+
+void readBattery() {
+  if (!batteryFitted || (int32_t)(millis() - batteryNext) < 0) return;
+  batteryNext = millis() + 1000;
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATTERY_PIN);
+  float v = sum / 16.0f * 2 / 1000;                // the resistors halve it
+  batteryV = batteryV == 0 ? v : batteryV + (v - batteryV) * 0.2f;
+}
+
+bool batteryKnown() { return batteryFitted && batteryV > 2.5; }
+bool batteryLow() { return batteryKnown() && batteryV <= BATTERY_LOW_V; }
+
+int batteryPercent() {
+  static const float V[] = {3.3, 3.5, 3.65, 3.75, 3.85, 4.0, 4.18}, P[] = {0, 7, 20, 40, 60, 80, 100};
+  if (batteryV <= V[0]) return 0;
+  for (int i = 1; i < 7; i++)
+    if (batteryV < V[i]) return (int)lroundf(P[i - 1] + (batteryV - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]));
+  return 100;
+}
+
+// True for 3 seconds out of every 10, so the warning takes turns with the normal screen.
+bool showBatteryWarning() { return batteryLow() && millis() / 1000 % 10 < 3; }
+
+// Empty for 10 seconds in a row, so a short dip doesn't count.
+bool batteryEmpty() {
+  if (!batteryKnown() || batteryV > BATTERY_EMPTY_V) { batteryEmptySince = 0; return false; }
+  if (!batteryEmptySince) batteryEmptySince = millis();
+  return millis() - batteryEmptySince >= 10000;
+}
 
 // ---------- SATELLITE LIST ----------
 // TinyGPSPlus only gives the number in use, so this reads the GSV (in view) and GSA (in use) lines itself.
@@ -359,7 +410,10 @@ Banner getBanner(const Buddy &b) {
   else if (offHeld()) snprintf(n.text, z, "Keep holding to turn off");
   else if (helpOn) snprintf(n.text, z, "SENDING HELP");
   else if (!radioOk) snprintf(n.text, z, "Radio failed");
-  else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
+  else if (showBatteryWarning()) {
+    snprintf(n.text, z, "Battery low: %d%%", batteryPercent());
+    n.bg = TFT_ORANGE; n.fg = TFT_BLACK; n.webBg = "#fa0"; n.webFg = "#000";
+  } else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
     snprintf(n.text, z, "Turning off soon: tap a button");
     n.bg = TFT_ORANGE; n.fg = TFT_BLACK; n.webBg = "#fa0"; n.webFg = "#000";
   } else if (pairing && !pairTail) {
@@ -566,6 +620,13 @@ void drawSpeed() {
   tft.drawString(t, 118, 176, &fonts::Font7);
   tft.setTextSize(1);
   tft.drawString("km/h", 118, 254, &fonts::Font4);
+  if (batteryKnown()) {
+    snprintf(t, sizeof(t), "%d%%", batteryPercent());
+    tft.setTextColor(batteryLow() ? TFT_ORANGE : TFT_WHITE, TFT_BLACK);
+    tft.setTextDatum(textdatum_t::middle_left);
+    tft.setTextPadding(60);
+    tft.drawString(t, 8, 274, &fonts::Font4);
+  }
 }
 
 // ---------- SMALL OLED ----------
@@ -620,8 +681,12 @@ void oledStatus(const Buddy &b, bool fix, int sats) {
     oled.drawStr(0, 10, t);
     if (phone) strcpy(t, "Open 192.168.4.1"); else snprintf(t, sizeof(t), "Password: %s", PHONE_PASSWORD);
     oled.drawStr(0, 23, t);
-    oled.drawStr(0, 36, phone ? "Phone: connected" : "Phone: not connected");
+    oled.drawStr(0, 36, phone ? "Phone: yes" : "Phone: no");
   } else oled.drawStr(0, 23, "Phone view is off");
+  if (batteryKnown()) {
+    snprintf(t, sizeof(t), "Batt %d%%", batteryPercent());
+    oled.drawStr(127 - oled.getStrWidth(t), 36, t);
+  }
   if (fix) snprintf(t, sizeof(t), "GPS: locked, %d sats", sats);
   else if (gps.charsProcessed() < 10) strcpy(t, "GPS: no data");
   else snprintf(t, sizeof(t), "GPS: searching, sees %d", satsHeard());
@@ -661,6 +726,10 @@ void drawOled() {
   } else if (b.any && b.p.state == HELP) {         // more important than any page
     oledCentre(b.p.name, 26, u8g2_font_helvB14_tr);
     oledCentre("NEEDS HELP", 50, u8g2_font_helvB14_tr);
+  } else if (showBatteryWarning()) {
+    oledCentre("Battery low", 28, u8g2_font_helvB14_tr);
+    snprintf(t, sizeof(t), "%d%% left", batteryPercent());
+    oledCentre(t, 52, u8g2_font_helvR10_tr);
   } else if (millis() - lastUsed >= AUTO_OFF_MS - AUTO_OFF_WARN_MS) {
     oledCentre("Turning off", 28, u8g2_font_helvB14_tr);
     oledCentre("Tap BOOT to stay on", 50, u8g2_font_helvR08_tr);
@@ -695,6 +764,12 @@ void drawOled() {
     oled.drawStr(0, 40, speed);
     oled.setFont(u8g2_font_helvR10_tr);
     oled.drawStr(0, 60, "km/h");
+    if (batteryKnown()) {
+      snprintf(t, sizeof(t), "%d%%", batteryPercent());
+      oled.setFont(u8g2_font_helvR08_tr);
+      oled.drawStr(40, 60, t);
+      oled.setFont(u8g2_font_helvR10_tr);
+    }
     snprintf(t, sizeof(t), "%d sats", sats);
     oled.drawStr(76, 40, t);
     oled.drawStr(76, 60, fix ? "GPS OK" : "No fix");
@@ -854,12 +929,13 @@ void sendData() {
   static char j[1100];
   snprintf(j, sizeof(j),
     "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
-    "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"debug\":{\"Version\":\"" VERSION "\","
+    "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"batt\":%d,\"battLow\":%d,\"debug\":{\"Battery\":\"%.2f V\",\"Version\":\"" VERSION "\","
     "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"OLED\":\"%s\",\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
     myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, (int)heading, bm, bd, sm, sd,
+    batteryKnown() ? batteryPercent() : -1, batteryLow(), batteryV,
     (int)gps.satellites.value(), (double)gps.hdop.hdop(), (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
     power / 4.0, oledOk ? "OK" : "not found", sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
@@ -941,14 +1017,15 @@ void sleepNow() {
   esp_deep_sleep_start();
 }
 
-void turnOff(const char *message) {
+void turnOff(const char *message, const char *oledMessage = "Off") {
   savedRide = {true, homeSet, homeLat, homeLon, tripM, topKmh, time(nullptr)};
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.setTextDatum(textdatum_t::middle_center);
   tft.setTextPadding(0);
   tft.drawString(message, 240, 160, &fonts::Font4);
-  if (oledOk) { oled.setPowerSave(0); oled.clearBuffer(); oledCentre("Off", 38, u8g2_font_helvB14_tr); oled.sendBuffer(); }
+  if (oledOk) { oled.setPowerSave(0); oled.clearBuffer(); oledCentre(oledMessage, 38, u8g2_font_helvB14_tr); oled.sendBuffer(); }
+  if (batteryLow()) delay(2500);                    // time to read why it went off
   while (digitalRead(BTN_BOOT) == LOW) delay(10);
   tft.setBrightness(0);
   tft.sleep();
@@ -1002,6 +1079,7 @@ void setup() {
   pinMode(BTN_VIEW, INPUT_PULLUP);
   Serial1.setRxBufferSize(2048);           // GPS data waits here while the screen draws
   Serial1.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  findBattery();
   startOled();
   oledStartStep(1, "GPS");
   oledStartStep(2, "Screen");
@@ -1063,6 +1141,8 @@ void loop() {
   bool button = false;
   for (int pin : {BTN_BOOT, BTN_VIEW, BTN_STOP, BTN_HELP}) button = button || digitalRead(pin) == LOW;
   if (button || helpOn || pairing || speedKmh() >= 5) lastUsed = millis();   // never turns off during a HELP call
+  readBattery();
+  if (batteryEmpty() && !helpOn) { turnOff("Battery empty. Charge it.", "Charge me"); return; }
   if (millis() - lastUsed >= AUTO_OFF_MS) { turnOff("Off. Hold BOOT to turn on."); return; }
   updatePairing();
   if (PHONE_VIEW) server.handleClient();
