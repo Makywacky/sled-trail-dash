@@ -48,11 +48,11 @@ const int GPS_TX_PIN = 39;               // module RX goes here
 // Optional P-channel MOSFET for the GPS: source to 3.3 V, drain to GPS VCC, gate here, 100k from gate to source.
 // Low = GPS on, high = GPS off. Without the MOSFET, wire GPS VCC to 3.3 V and leave this pin empty.
 const int GPS_POWER_PIN = 1;
-const int BATTERY_PIN = 2;               // middle of two equal resistors (100k) from battery + to GND
+const int BATTERY_PIN = 7;               // middle of two equal resistors (100k) from battery + to GND
 const float BATTERY_LOW_V = 3.5, BATTERY_EMPTY_V = 3.3;
 const int OLED_SDA = 42, OLED_SCL = 41;  // optional 0.96" SSD1306 OLED, powered from 3.3 V
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
-const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
+const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 17;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = zoom in/out, hold 2 s = pair
 const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold = power on/off, tap = next OLED page
