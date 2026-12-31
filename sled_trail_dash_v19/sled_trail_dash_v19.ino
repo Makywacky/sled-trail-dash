@@ -1,4 +1,4 @@
-// Sled Trail Dash v18  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v19  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v18"
+#define VERSION "v19"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -164,6 +164,7 @@ int satCount = 0;
 Preferences prefs;
 bool batteryFitted = false;           // are the two battery resistors there?
 float batteryV = 0;
+int batteryShown = -1;                // the percentage on screen, only moves on a real change
 uint32_t batteryNext = 0, batteryEmptySince = 0;
 RTC_DATA_ATTR Ride savedRide;             // survives while "off", lost if the battery is unplugged
 char myName[12] = "";
@@ -199,24 +200,27 @@ void findBattery() {
   batteryFitted = abs(seen[0] - seen[1]) < 150 && seen[0] > 1250 && seen[0] < 2250;
 }
 
+bool batteryKnown() { return batteryFitted && batteryV > 2.5; }
+bool batteryLow() { return batteryKnown() && batteryV <= BATTERY_LOW_V; }
+
+int batteryFromVoltage() {
+  static const float V[] = {3.3, 3.5, 3.65, 3.75, 3.85, 4.0, 4.18}, P[] = {0, 7, 20, 40, 60, 80, 100};
+  if (batteryV <= V[0]) return 0;
+  for (int i = 1; i < 7; i++)
+    if (batteryV < V[i]) return (int)lroundf(P[i - 1] + (batteryV - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]));
+  return 100;
+}
+int batteryPercent() { return batteryShown; }
+
 void readBattery() {
   if (!batteryFitted || (int32_t)(millis() - batteryNext) < 0) return;
   batteryNext = millis() + 1000;
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum += analogReadMilliVolts(BATTERY_PIN);
   float v = sum / 16.0f * 2 / 1000;                // the resistors halve it
-  batteryV = batteryV == 0 ? v : batteryV + (v - batteryV) * 0.2f;
-}
-
-bool batteryKnown() { return batteryFitted && batteryV > 2.5; }
-bool batteryLow() { return batteryKnown() && batteryV <= BATTERY_LOW_V; }
-
-int batteryPercent() {
-  static const float V[] = {3.3, 3.5, 3.65, 3.75, 3.85, 4.0, 4.18}, P[] = {0, 7, 20, 40, 60, 80, 100};
-  if (batteryV <= V[0]) return 0;
-  for (int i = 1; i < 7; i++)
-    if (batteryV < V[i]) return (int)lroundf(P[i - 1] + (batteryV - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]));
-  return 100;
+  batteryV = batteryV == 0 ? v : batteryV + (v - batteryV) * 0.1f;
+  int p = batteryFromVoltage();
+  if (batteryShown < 0 || p == 0 || p <= batteryShown - 2 || p >= batteryShown + 4) batteryShown = p;   // up only if it is charging
 }
 
 // True for 3 seconds out of every 10, so the warning takes turns with the normal screen.
