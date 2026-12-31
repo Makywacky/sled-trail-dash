@@ -1,10 +1,10 @@
-// Sled Trail Dash v16  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v17  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
 //
 // Power: hold BOOT 3 seconds = off, hold BOOT 1 second = on. Off is the ESP32's deep sleep.
-// The board's 3.3 V pin stays live in deep sleep, so power the GPS from GPS_POWER_PIN instead.
+// The board's 3.3 V pin stays live in deep sleep, so GPS_POWER_PIN can switch the GPS through a P-channel MOSFET.
 //
 // Arduino IDE: "esp32 by Espressif" boards package 3.x, libraries TinyGPSPlus, LovyanGFX and U8g2.
 //   Tools > Partition Scheme: "Minimal SPIFFS", which has the two app slots Wi-Fi updates need
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v16"
+#define VERSION "v17"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -45,7 +45,9 @@ const char PHONE_PASSWORD[] = "sledtrail"; // at least 8 characters; change it
 
 const int GPS_RX_PIN = 38;               // module TX goes here
 const int GPS_TX_PIN = 39;               // module RX goes here
-const int GPS_POWER_PIN = 1;             // GPS VCC goes here: on with the dash, off with the dash
+// Optional P-channel MOSFET for the GPS: source to 3.3 V, drain to GPS VCC, gate here, 100k from gate to source.
+// Low = GPS on, high = GPS off. Without the MOSFET, wire GPS VCC to 3.3 V and leave this pin empty.
+const int GPS_POWER_PIN = 1;
 const int OLED_SDA = 42, OLED_SCL = 41;  // optional 0.96" SSD1306 OLED, powered from 3.3 V
 const int RGB_LED_PIN = 48;              // the board's addressable LED, kept off (some boards use 38, the GPS pin)
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 7;
@@ -64,6 +66,7 @@ const uint32_t OLED_REDRAW_MS = 100;     // 10 times a second
 const uint32_t OLED_PEEK_MS = 10000;     // a BOOT tap lights it this long while riding
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
+const float SPEED_START_KMH = 5, SPEED_STOP_KMH = 3;   // GPS jitter below this shows as 0
 const float STOP_KMH = 3, MOVING_KMH = 8;
 const uint32_t AUTO_STOP_MS = 60000;     // still this long = stopped
 const int ZOOM_CLOSE = 15, ZOOM_WIDE = 13;   // must match the zooms made by make_map.py
@@ -274,7 +277,19 @@ int satsUsed() {
 
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
-float speedKmh() { return haveFix() && gps.speed.isValid() && gps.speed.age() < 3000 ? gps.speed.kmph() : 0; }
+
+// Standing still, a GPS still reports a few km/h of jitter. So the speed stays 0 until two readings
+// in a row are clearly moving, and goes back to 0 once it drops low again.
+bool reallyMoving = false;
+void updateSpeed(float kmh) {
+  static int fast = 0;
+  fast = kmh >= SPEED_START_KMH ? fast + 1 : 0;
+  if (fast >= 2) reallyMoving = true;
+  else if (kmh < SPEED_STOP_KMH) reallyMoving = false;
+}
+float speedKmh() {
+  return reallyMoving && haveFix() && gps.speed.isValid() && gps.speed.age() < 3000 ? gps.speed.kmph() : 0;
+}
 RideState myState() { return helpOn ? HELP : (manualStop || autoStop) ? STOPPED : RIDING; }
 
 // Fires once per press, after the button has been held for holdMs.
@@ -917,8 +932,8 @@ void sleepNow() {
   delay(50);
   for (int pin : {GPS_POWER_PIN, TFT_BL}) {
     pinMode(pin, OUTPUT);
-    digitalWrite(pin, LOW);
-    gpio_hold_en((gpio_num_t)pin);                  // stay off during sleep
+    digitalWrite(pin, pin == GPS_POWER_PIN ? HIGH : LOW);   // both off
+    gpio_hold_en((gpio_num_t)pin);                  // stay that way during sleep
   }
   rtc_gpio_pullup_en((gpio_num_t)BTN_BOOT);
   rtc_gpio_pulldown_dis((gpio_num_t)BTN_BOOT);
@@ -968,8 +983,7 @@ void startPower() {
   gpio_hold_dis((gpio_num_t)TFT_BL);
   gpio_hold_dis((gpio_num_t)GPS_POWER_PIN);
   pinMode(GPS_POWER_PIN, OUTPUT);
-  gpio_set_drive_capability((gpio_num_t)GPS_POWER_PIN, GPIO_DRIVE_CAP_3);   // strongest setting
-  digitalWrite(GPS_POWER_PIN, HIGH);
+  digitalWrite(GPS_POWER_PIN, LOW);                 // MOSFET on
   rgbOff();
 }
 
@@ -1019,7 +1033,10 @@ void loop() {
   while (Serial1.available()) {
     char c = Serial1.read();
     readSatChar(c);
-    if (gps.encode(c) && gps.location.isUpdated()) onNewFix();
+    if (gps.encode(c)) {
+      if (gps.speed.isUpdated()) updateSpeed(gps.speed.kmph());
+      if (gps.location.isUpdated()) onNewFix();
+    }
   }
 
   RideState before = myState();
