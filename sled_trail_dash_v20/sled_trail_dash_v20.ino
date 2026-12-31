@@ -1,4 +1,4 @@
-// Sled Trail Dash v19  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v20  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v19"
+#define VERSION "v20"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -220,7 +220,7 @@ void readBattery() {
   float v = sum / 16.0f * 2 / 1000;                // the resistors halve it
   batteryV = batteryV == 0 ? v : batteryV + (v - batteryV) * 0.1f;
   int p = batteryFromVoltage();
-  if (batteryShown < 0 || p == 0 || p <= batteryShown - 2 || p >= batteryShown + 4) batteryShown = p;   // up only if it is charging
+  if (batteryShown < 0 || p == 0 || p < batteryShown || p >= batteryShown + 4) batteryShown = p;   // up only if it is charging
 }
 
 // True for 3 seconds out of every 10, so the warning takes turns with the normal screen.
