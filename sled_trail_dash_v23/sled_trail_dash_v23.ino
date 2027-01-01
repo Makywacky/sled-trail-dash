@@ -1,4 +1,4 @@
-// Sled Trail Dash v22  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v23  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v22"
+#define VERSION "v23"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -55,7 +55,7 @@ const int RGB_LED_PIN = 48;              // the board's addressable LED, kept of
 const int TFT_SCK = 12, TFT_MOSI = 11, TFT_CS = 10, TFT_DC = 9, TFT_RST = 8, TFT_BL = 17;
 const int SD_SCK_PIN = 13, SD_MOSI_PIN = 14, SD_MISO_PIN = 15, SD_CS_PIN = 16;   // TF card slot
 const int BTN_VIEW = 6;                  // button to GND: tap = zoom in/out, hold 2 s = pair
-const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold = power on/off, tap = next OLED page
+const int BTN_BOOT = 0;                  // the BOOT button already on the board: hold = power on/off, tap = next OLED page, 3 quick taps = hidden stats
 const int BTN_STOP = 4;                  // button to GND: tap = "I stopped" on/off
 const int BTN_HELP = 5;                  // button to GND: hold 1 s = HELP on/off
 
@@ -136,6 +136,11 @@ LGFX tft;
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE, OLED_SCL, OLED_SDA);
 bool oledOk = false;
 int oledPage = 0;                     // 0 status, 1 everything, 2 speed, 3 heading, 4 satellites
+bool statsOpen = false;               // the hidden menu
+int statsPage = 0;
+uint32_t statsUsedAt = 0;
+int buddyRssi = 0;                    // signal strength of the last packet, guarded by mux
+uint32_t packetsSent = 0, loopsPerSecond = 0;
 bool oledDark = false, oledRiding = false;
 uint32_t oledPeekUntil = 0, welcomeUntil = 0;
 uint32_t nextOled = 0;
@@ -571,6 +576,7 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   portENTER_CRITICAL(&mux);
   if (paired && !memcmp(info->src_addr, buddyMac, 6)) {   // only our own buddy
     rxPacket = p; rxAt = millis(); rxAny = true; rxCount++;
+    if (info->rx_ctrl) buddyRssi = info->rx_ctrl->rssi;
   }
   portEXIT_CRITICAL(&mux);
 }
@@ -585,7 +591,7 @@ void sendPacket() {
     p.lonE7 = (int32_t)lround(gps.location.lng() * 1e7);
   }
   p.kmh10 = (uint16_t)(speedKmh() * 10);
-  esp_now_send(BROADCAST, (const uint8_t *)&p, sizeof(p));
+  if (esp_now_send(BROADCAST, (const uint8_t *)&p, sizeof(p)) == ESP_OK) packetsSent++;
 }
 
 // ---------- PAIRING ----------
@@ -809,7 +815,136 @@ bool oledShouldBeDark(const Buddy &b) {
   if (v >= OLED_OFF_KMH) oledRiding = true;
   else if (v < OLED_ON_KMH) oledRiding = false;
   bool peek = (int32_t)(oledPeekUntil - millis()) > 0;
-  return oledRiding && !peek && !offHeld() && !(b.any && b.p.state == HELP);
+  return oledRiding && !peek && !statsOpen && !offHeld() && !(b.any && b.p.state == HELP);
+}
+
+// ---------- HIDDEN STATS ----------
+const int STATS_PAGES = 9;
+int statsRow = 0;
+
+void statsLine(const char *label, const char *format, ...) {
+  char value[28];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(value, sizeof(value), format, args);
+  va_end(args);
+  int y = 19 + 11 * statsRow++;
+  oled.drawStr(0, y, label);
+  oled.drawStr(128 - oled.getStrWidth(value), y, value);
+}
+
+// Storage in the unit that reads best.
+void formatBytes(char *out, size_t n, uint64_t bytes) {
+  if (bytes >= 1000000000ULL) snprintf(out, n, "%.1f GB", bytes / 1e9);
+  else if (bytes >= 1000000ULL) snprintf(out, n, "%.1f MB", bytes / 1e6);
+  else snprintf(out, n, "%d kB", (int)(bytes / 1000));
+}
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restart";
+    case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "froze";
+    case ESP_RST_BROWNOUT: return "low voltage";
+    case ESP_RST_DEEPSLEEP: return "BOOT button";
+    default: return "other";
+  }
+}
+
+void drawStats(const Buddy &b) {
+  static const char *TITLES[STATS_PAGES] = {"Battery", "GPS", "GPS data", "Position", "Radio", "Rider 2", "TF card", "Chip", "System"};
+  char a[20];
+  statsRow = 0;
+  oled.setFont(u8g2_font_helvR08_tr);
+  snprintf(a, sizeof(a), "%d/%d", statsPage + 1, STATS_PAGES);
+  oled.drawStr(0, 8, TITLES[statsPage]);
+  oled.drawStr(128 - oled.getStrWidth(a), 8, a);
+  oled.drawHLine(0, 10, 128);
+  if (statsPage == 0) {
+    if (batteryKnown()) {
+      statsLine("Voltage", "%.3f V", batteryV);
+      statsLine("Charge", "%d%%", batteryPercent());
+    } else { statsLine("Voltage", "not wired"); statsLine("Charge", "--"); }
+    statsLine("Pin reads", "%d mV", (int)analogReadMilliVolts(BATTERY_PIN));
+    statsLine("Warns / off", "%.1f / %.1f V", BATTERY_LOW_V, BATTERY_EMPTY_V);
+    statsLine("Chip temp", "%.0f C", temperatureRead());
+  } else if (statsPage == 1) {
+    statsLine("Lock", "%s, %s", haveFix() ? "yes" : "no", gpsWeak() ? "weak" : "good");
+    statsLine("Using / hears", "%d / %d", satsUsed(), satsHeard());
+    statsLine("Best signal", "%d dB", satCount ? satList[0].signal : 0);
+    statsLine("HDOP", "%.1f", gps.hdop.hdop());
+    statsLine("Updates", "%.1f /s", gpsRate);
+  } else if (statsPage == 2) {
+    statsLine("Baud", "%lu", (unsigned long)gpsBaud);
+    statsLine("Raw speed", "%.1f km/h", gps.speed.isValid() ? gps.speed.kmph() : 0.0);
+    statsLine("Heading", headingKnown ? "%d deg" : "--", (int)heading);
+    statsLine("Characters", "%lu", (unsigned long)gps.charsProcessed());
+    statsLine("Bad lines", "%lu", (unsigned long)gps.failedChecksum());
+  } else if (statsPage == 3) {
+    bool ok = gps.location.isValid();
+    statsLine("Lat", ok ? "%.6f" : "--", gps.location.lat());
+    statsLine("Lon", ok ? "%.6f" : "--", gps.location.lng());
+    statsLine("Altitude", gps.altitude.isValid() ? "%d m" : "--", (int)gps.altitude.meters());
+    statsLine("UTC time", gps.time.isValid() ? "%02d:%02d:%02d" : "--", gps.time.hour(), gps.time.minute(), gps.time.second());
+    statsLine("Trip / top", "%.1f km / %d", tripM / 1000, (int)lroundf(topKmh));
+  } else if (statsPage == 4) {
+    int8_t power = 0;
+    esp_wifi_get_max_tx_power(&power);
+    wifi_sta_list_t phones = {};
+    if (PHONE_VIEW) esp_wifi_ap_get_sta_list(&phones);
+    statsLine("Power", "%.0f dBm, %d mW", power / 4.0, (int)lround(pow(10, power / 40.0)));
+    statsLine("Channel", "%d", RADIO_CHANNEL);
+    statsLine("Phones", "%d", phones.num);
+    statsLine("Phone signal", phones.num ? "%d dBm" : "--", phones.num ? phones.sta[0].rssi : 0);
+    statsLine("ID", "%02X%02X%02X%02X%02X%02X", myMac[0], myMac[1], myMac[2], myMac[3], myMac[4], myMac[5]);
+  } else if (statsPage == 5) {
+    portENTER_CRITICAL(&mux);
+    int rssi = buddyRssi;
+    portEXIT_CRITICAL(&mux);
+    statsLine("Link", "%s", !paired ? "not paired" : !b.any ? "waiting" : b.lost ? "lost" : "connected");
+    statsLine("Signal", b.any ? "%d dBm" : "--", rssi);
+    statsLine("Got / sent", "%lu / %lu", (unsigned long)rxCount, (unsigned long)packetsSent);
+    statsLine("Last packet", b.any ? "%.1f s ago" : "--", b.age / 1000.0);
+    if (b.hasPos && haveFix()) formatDistance(a, sizeof(a), TinyGPSPlus::distanceBetween(gps.location.lat(), gps.location.lng(), b.lat, b.lon));
+    else strcpy(a, "--");
+    statsLine("Distance", "%s", a);
+  } else if (statsPage == 6) {
+    static bool counted = false;
+    static uint64_t total = 0, used = 0;
+    if (!sdOk) { statsLine("Card", "not found"); statsLine("Map memory", mapMem ? "OK" : "PSRAM off"); return; }
+    if (!counted) {                                  // slow on big cards, so only once
+      oledCentre("Counting...", 40, u8g2_font_helvR08_tr);
+      oled.sendBuffer();
+      total = SD.totalBytes(); used = SD.usedBytes();
+      counted = true;
+      return;
+    }
+    uint8_t type = SD.cardType();
+    int tiles = 0;
+    for (int i = 0; i < 9; i++) tiles += tileInfo[i].found;
+    statsLine("Card", "%s", type == CARD_SDHC ? "SDHC" : type == CARD_SD ? "SD" : type == CARD_MMC ? "MMC" : "unknown");
+    formatBytes(a, sizeof(a), total); statsLine("Size", "%s", a);
+    formatBytes(a, sizeof(a), used); statsLine("Used", "%s", a);
+    formatBytes(a, sizeof(a), total - used); statsLine("Free", "%s", a);
+    statsLine("Map tiles", "%d of 9 loaded", tiles);
+  } else if (statsPage == 7) {
+    static uint32_t sketch = ESP.getSketchSize();     // reads the whole app, so only once
+    statsLine("Clock", "%d MHz", (int)ESP.getCpuFreqMHz());
+    statsLine("RAM free", "%d of %d kB", (int)(ESP.getFreeHeap() / 1024), (int)(ESP.getHeapSize() / 1024));
+    if (ESP.getPsramSize()) statsLine("PSRAM free", "%.1f of %d MB", ESP.getFreePsram() / 1048576.0, (int)lround(ESP.getPsramSize() / 1048576.0));
+    else statsLine("PSRAM", "off");
+    statsLine("App size", "%.2f MB", sketch / 1048576.0);
+    statsLine("Loops", "%lu /s", (unsigned long)loopsPerSecond);
+  } else {
+    uint32_t up = millis() / 1000, idle = millis() - lastUsed;
+    uint32_t left = idle < AUTO_OFF_MS ? (AUTO_OFF_MS - idle) / 1000 : 0;
+    statsLine("Version", "%s", VERSION);
+    statsLine("Running for", "%lu:%02lu:%02lu", (unsigned long)(up / 3600), (unsigned long)(up / 60 % 60), (unsigned long)(up % 60));
+    statsLine("Started by", "%s", resetReason());
+    statsLine("Auto-off in", "%lu:%02lu", (unsigned long)(left / 60), (unsigned long)(left % 60));
+    statsLine("Built", "%s", __DATE__);
+  }
 }
 
 void drawOled() {
@@ -833,6 +968,8 @@ void drawOled() {
   } else if (b.any && b.p.state == HELP) {         // more important than any page
     oledCentre(b.p.name, 26, u8g2_font_helvB14_tr);
     oledCentre("NEEDS HELP", 50, u8g2_font_helvB14_tr);
+  } else if (statsOpen) {
+    drawStats(b);
   } else if (showBatteryWarning()) {
     oledCentre("Battery low", 28, u8g2_font_helvB14_tr);
     snprintf(t, sizeof(t), "%d%% left", batteryPercent());
@@ -1231,6 +1368,9 @@ void loop() {
   }
 
   watchGps();
+  static uint32_t loops = 0, loopsAt = 0;
+  loops++;
+  if (millis() - loopsAt >= 1000) { loopsPerSecond = loops; loops = 0; loopsAt = millis(); }
 
   RideState before = myState();
   updateStopped();
@@ -1245,7 +1385,17 @@ void loop() {
   Press boot = tapOrHold(bootBtn, OFF_HOLD_MS);
   if (boot == HOLD) { turnOff("Off. Let go of the button."); return; }
   if (boot == TAP && millis() - bootBtn.since < 500) {   // letting go of a longer press just cancels it
-    if (oledDark) oledPeekUntil = millis() + OLED_PEEK_MS;       // first tap only wakes the screen
+    static uint32_t lastTap = 0;
+    static int taps = 0, pageBefore = 0;
+    if (millis() - lastTap > 350) { taps = 0; pageBefore = oledPage; }
+    lastTap = statsUsedAt = millis();
+    if (++taps == 3) {                                   // three quick taps open or close the hidden stats
+      taps = 0;
+      statsOpen = !statsOpen;
+      statsPage = 0;
+      oledPage = pageBefore;
+    } else if (statsOpen) statsPage = (statsPage + 1) % STATS_PAGES;
+    else if (oledDark) oledPeekUntil = millis() + OLED_PEEK_MS;       // first tap only wakes the screen
     else {
       oledPage = (oledPage + 1) % 5;
       if (oledRiding) oledPeekUntil = millis() + OLED_PEEK_MS;
@@ -1268,7 +1418,8 @@ void loop() {
     sendPacket();
     nextSend = now + 900 + random(200);   // jitter so the two boards don't collide
   }
-  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + OLED_REDRAW_MS; }
+  if ((int32_t)(now - nextOled) >= 0) { drawOled(); nextOled = now + (statsOpen ? 250 : OLED_REDRAW_MS); }
+  if (statsOpen && now - statsUsedAt >= 120000) statsOpen = false;   // closes itself after 2 minutes
   if ((int32_t)(now - nextCompass) >= 0) { glideCompass(); drawCompass(); nextCompass = now + 100; }
   if ((int32_t)(now - nextDraw) >= 0) { drawScreen(); nextDraw = now + 250; }
 }
