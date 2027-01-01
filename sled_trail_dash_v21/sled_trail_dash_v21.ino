@@ -1,4 +1,4 @@
-// Sled Trail Dash v20  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v21  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v20"
+#define VERSION "v21"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -68,7 +68,6 @@ const uint32_t OLED_REDRAW_MS = 100;     // 10 times a second
 const uint32_t OLED_PEEK_MS = 10000;     // a BOOT tap lights it this long while riding
 const uint32_t PAIR_MS = 120000;         // how long pairing stays open
 
-const float SPEED_START_KMH = 5, SPEED_STOP_KMH = 3;   // GPS jitter below this shows as 0
 const float STOP_KMH = 3, MOVING_KMH = 8;
 const uint32_t AUTO_STOP_MS = 60000;     // still this long = stopped
 const int ZOOM_CLOSE = 15, ZOOM_WIDE = 13;   // must match the zooms made by make_map.py
@@ -333,17 +332,32 @@ int satsUsed() {
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
 
-// Standing still, a GPS still reports a few km/h of jitter. So the speed stays 0 until two readings
-// in a row are clearly moving, and goes back to 0 once it drops low again.
+// Standing still, a GPS still reports a few km/h of jitter, about the same as walking. What tells them
+// apart is the position: jitter wobbles on the spot, walking covers ground. So this also looks at how
+// far you really got over the last 5 readings (5 seconds).
 bool reallyMoving = false;
-void updateSpeed(float kmh) {
-  static int fast = 0;
-  fast = kmh >= SPEED_START_KMH ? fast + 1 : 0;
-  if (fast >= 2) reallyMoving = true;
-  else if (kmh < SPEED_STOP_KMH) reallyMoving = false;
+float shownKmh = 0;
+void updateSpeed(float kmh, double lat, double lon, float hdop) {
+  static double pastLat[5], pastLon[5];
+  static int count = 0, fast = 0, still = 0;
+  static uint32_t lastAt = 0;
+  if (millis() - lastAt > 5000) count = 0;           // the signal was gone, start over
+  lastAt = millis();
+  bool full = count >= 5;
+  double covered = full ? TinyGPSPlus::distanceBetween(pastLat[count % 5], pastLon[count % 5], lat, lon) : 0;
+  pastLat[count % 5] = lat; pastLon[count % 5] = lon;
+  count = count >= 100 ? 51 : count + 1;             // keeps counting without ever overflowing
+
+  fast = kmh >= 5 ? fast + 1 : 0;
+  bool walking = full && covered >= 4.5 && kmh >= 2 && hdop <= 3;
+  still = kmh < 1 || (kmh < 3 && covered < 3) ? still + 1 : 0;
+  if (!reallyMoving && (fast >= 2 || walking)) { reallyMoving = true; shownKmh = kmh; still = 0; }
+  else if (reallyMoving && still >= 3) reallyMoving = false;
+  // At low speed the readings jump around, so average them. Riding speed is shown as it comes.
+  shownKmh = kmh >= 15 || kmh < 1 ? kmh : shownKmh + (kmh - shownKmh) * 0.4f;
 }
 float speedKmh() {
-  return reallyMoving && haveFix() && gps.speed.isValid() && gps.speed.age() < 3000 ? gps.speed.kmph() : 0;
+  return reallyMoving && haveFix() && gps.speed.isValid() && gps.speed.age() < 3000 ? shownKmh : 0;
 }
 RideState myState() { return helpOn ? HELP : (manualStop || autoStop) ? STOPPED : RIDING; }
 
@@ -380,10 +394,10 @@ void onNewFix() {
   float v = speedKmh();
   if (!homeSet && gps.hdop.hdop() < 3) { homeLat = lat; homeLon = lon; homeSet = true; }
   if (v > topKmh) topKmh = v;
-  if (v > 5 && gps.course.isValid()) { heading = gps.course.deg(); headingKnown = true; }
+  if (v > 3 && gps.course.isValid()) { heading = gps.course.deg(); headingKnown = true; }
   if (!tripAnchor) { lastLat = lat; lastLon = lon; tripAnchor = true; }
   double step = TinyGPSPlus::distanceBetween(lastLat, lastLon, lat, lon);
-  if (v > STOP_KMH && step >= 8) { tripM += step; lastLat = lat; lastLon = lon; }
+  if (v > 0 && step >= 8) { tripM += step; lastLat = lat; lastLon = lon; }
 }
 
 void updateStopped() {
@@ -1116,8 +1130,10 @@ void loop() {
     char c = Serial1.read();
     readSatChar(c);
     if (gps.encode(c)) {
-      if (gps.speed.isUpdated()) updateSpeed(gps.speed.kmph());
-      if (gps.location.isUpdated()) onNewFix();
+      bool newSpeed = gps.speed.isUpdated(), newPlace = gps.location.isUpdated();   // reading them clears these
+      if (newSpeed && gps.location.isValid())
+        updateSpeed(gps.speed.kmph(), gps.location.lat(), gps.location.lng(), gps.hdop.hdop());
+      if (newPlace) onNewFix();
     }
   }
 
