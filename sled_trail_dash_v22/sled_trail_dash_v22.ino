@@ -1,4 +1,4 @@
-// Sled Trail Dash v21  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
+// Sled Trail Dash v22  -  ESP32-S3 + ATGM336H GPS + 4" ST7796S TFT + ESP-NOW buddy link
 // Every board runs the SAME firmware. To pair two: tap Pair on the phone page of both,
 // or hold View for 2 seconds on both. The pairing and your name are remembered.
 // Versions 3 and up can talk to each other, but not to version 1 or 2.
@@ -35,7 +35,7 @@
 #include "page.h"
 
 // ---------- SETTINGS ----------
-#define VERSION "v21"
+#define VERSION "v22"
 const bool TFT_INVERT = false;           // set true if the colours look like a photo negative
 const bool TFT_RED_BLUE_SWAP = false;    // set true if red and blue are swapped
 const uint8_t RADIO_CHANNEL = 1;         // must match on both boards
@@ -399,33 +399,45 @@ void watchGps() {
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
 
+// Indoors or under cover the GPS guesses from faint, bounced signals, and can claim 20 km/h on a couch.
+bool gpsWeak() {
+  int strong = 0;
+  for (int i = 0; i < satCount; i++) strong += satUsed(satList[i]) && satList[i].signal >= 28;
+  return gps.hdop.hdop() > 2.5 || gps.satellites.value() < 6 || strong < 4;
+}
+
 // Standing still, a GPS still reports a few km/h of jitter, about the same as walking. What tells them
 // apart is the position: jitter wobbles on the spot, walking covers ground. So this also looks at how
 // far you really got over the last 3 to 4 seconds. Works at any GPS update rate.
 bool reallyMoving = false;
 float shownKmh = 0;
-void updateSpeed(float kmh, double lat, double lon, float hdop) {
-  static double pastLat[4], pastLon[4];              // one position per second
+void updateSpeed(float kmh, double lat, double lon, float hdop, bool weak) {
+  static double pastLat[4], pastLon[4], pastPath[4], path = 0;              // one position per second
   static int count = 0, fast = 0;
-  static uint32_t lastAt = 0, savedAt = 0, fastSince = 0, stillFrom = 0;
+  static uint32_t lastAt = 0, savedAt = 0, fastSince = 0, slowAt = 0, stillFrom = 0;
   uint32_t now = millis();
   float dt = (now - lastAt) / 1000.0f;
-  if (dt > 3) { count = 0; fast = 0; stillFrom = now; }   // the signal was gone, start over
+  if (dt > 3) { count = 0; fast = 0; path = 0; dt = 0; stillFrom = slowAt = now; }   // the signal was gone, start over
   lastAt = now;
+  path += kmh / 3.6 * dt;                            // how far the speed readings say you went
   bool full = count >= 4;
+  double claimed = full ? path - pastPath[count % 4] : 0;
   double covered = full ? TinyGPSPlus::distanceBetween(pastLat[count % 4], pastLon[count % 4], lat, lon) : 0;
   if (count == 0 || now - savedAt >= 950) {
-    pastLat[count % 4] = lat; pastLon[count % 4] = lon;
+    pastLat[count % 4] = lat; pastLon[count % 4] = lon; pastPath[count % 4] = path;
     count = count >= 100 ? 41 : count + 1;           // keeps counting without ever overflowing
     savedAt = now;
   }
   if (kmh < 5) fast = 0;
   else if (fast++ == 0) fastSince = now;
-  bool clearlyFast = fast >= 2 && now - fastSince >= 400;
-  bool walking = full && covered >= 3 && kmh >= 2 && hdop <= 3;
-  if (!(kmh < 1 || (kmh < 3 && covered < 2.5))) stillFrom = now;
+  if (kmh < 2.5) slowAt = now;
+  // Speed and position have to tell the same story
+  bool agree = full && covered >= 3 && covered >= claimed * 0.5 && covered <= claimed * 1.8 + 2;
+  bool starting = weak ? agree && now - slowAt >= 5000
+                       : (fast >= 2 && now - fastSince >= 800) || (agree && kmh >= 2 && hdop <= 3);
+  if (!(kmh < 1 || (kmh < 3 && (weak || covered < 2.5)))) stillFrom = now;
 
-  if (!reallyMoving && (clearlyFast || walking)) { reallyMoving = true; shownKmh = kmh; stillFrom = now; }
+  if (!reallyMoving && starting) { reallyMoving = true; shownKmh = kmh; stillFrom = now; }
   else if (reallyMoving && now - stillFrom >= 2000) reallyMoving = false;
   // At low speed the readings jump around, so average about a second. Riding speed is shown as it comes.
   shownKmh = kmh >= 15 || kmh < 1 ? kmh : shownKmh + (kmh - shownKmh) * (1 - expf(-dt / 1.2f));
@@ -471,7 +483,7 @@ void onNewFix() {
   double lat = gps.location.lat(), lon = gps.location.lng();
   float v = speedKmh();
   if (!homeSet && gps.hdop.hdop() < 3) { homeLat = lat; homeLon = lon; homeSet = true; }
-  if (v > topKmh) topKmh = v;
+  if (v > topKmh && !gpsWeak()) topKmh = v;
   if (!tripAnchor) { lastLat = lat; lastLon = lon; tripAnchor = true; }
   double step = TinyGPSPlus::distanceBetween(lastLat, lastLon, lat, lon);
   if (v > 0 && step >= 8) { tripM += step; lastLat = lat; lastLon = lon; }
@@ -1025,13 +1037,13 @@ void sendData() {
   snprintf(j, sizeof(j),
     "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
     "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"batt\":%d,\"battLow\":%d,\"debug\":{\"Battery\":\"%.2f V\",\"Version\":\"" VERSION "\","
-    "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS updates per second\":%.1f,\"GPS baud\":%lu,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
+    "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS updates per second\":%.1f,\"GPS signal\":\"%s\",\"GPS baud\":%lu,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"OLED\":\"%s\",\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
     myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, (int)heading, bm, bd, sm, sd,
     batteryKnown() ? batteryPercent() : -1, batteryLow(), batteryV,
-    (int)gps.satellites.value(), (double)gps.hdop.hdop(), gpsRate, (unsigned long)gpsBaud, (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
+    (int)gps.satellites.value(), (double)gps.hdop.hdop(), gpsRate, gpsWeak() ? "weak" : "good", (unsigned long)gpsBaud, (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
     power / 4.0, oledOk ? "OK" : "not found", sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   server.send(200, "application/json", j);
@@ -1210,7 +1222,7 @@ void loop() {
     if (gps.encode(c)) {
       bool newSpeed = gps.speed.isUpdated(), newPlace = gps.location.isUpdated();   // reading them clears these
       if (newSpeed && gps.location.isValid()) {
-        updateSpeed(gps.speed.kmph(), gps.location.lat(), gps.location.lng(), gps.hdop.hdop());
+        updateSpeed(gps.speed.kmph(), gps.location.lat(), gps.location.lng(), gps.hdop.hdop(), gpsWeak());
         updateHeading();
         gpsReadings++;
       }
