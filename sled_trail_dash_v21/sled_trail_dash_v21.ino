@@ -329,32 +329,106 @@ int satsUsed() {
   return n;
 }
 
+// ---------- GPS SETUP ----------
+// The module starts at 9600 baud and one update a second. This moves it to 115200 baud and five.
+// It forgets that when it loses power but not when only the ESP32 restarts, so look for it at both speeds.
+uint32_t gpsBaud = 0, gpsReadings = 0;
+float gpsRate = 0;
+int gpsRetries = 0;
+
+void gpsCommand(const char *body) {
+  uint8_t sum = 0;
+  for (const char *c = body; *c; c++) sum ^= *c;
+  char line[72];
+  snprintf(line, sizeof(line), "$%s*%02X\r\n", body, sum);
+  Serial1.print(line);
+  Serial1.flush();
+  delay(60);
+}
+
+// Listens for one sentence with a correct checksum.
+bool gpsHeardAt(uint32_t baud) {
+  Serial1.updateBaudRate(baud);
+  while (Serial1.available()) Serial1.read();
+  uint32_t start = millis();
+  uint8_t sum = 0, given = 0;
+  int stage = 0;                                     // 0 waiting for $, 1 in the text, 2 and 3 checksum digits
+  while (millis() - start < 1300) {
+    if (!Serial1.available()) { delay(1); continue; }
+    char c = Serial1.read();
+    if (c == '$') { stage = 1; sum = 0; given = 0; }
+    else if (stage == 1 && c == '*') stage = 2;
+    else if (stage == 1) { if (c < 32 || c > 126) stage = 0; else sum ^= c; }
+    else if (stage >= 2) {
+      int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+      if (digit < 0) { stage = 0; continue; }
+      given = given * 16 + digit;
+      if (++stage == 4) { if (given == sum) return true; stage = 0; }
+    }
+  }
+  return false;
+}
+
+void setupGps(int rounds) {
+  gpsBaud = 0;
+  for (int i = 0; i < rounds && !gpsBaud; i++)
+    for (uint32_t baud : {9600, 115200})
+      if (!gpsBaud && gpsHeardAt(baud)) gpsBaud = baud;
+  if (!gpsBaud) { Serial1.updateBaudRate(9600); return; }
+  if (gpsBaud == 9600) {
+    gpsCommand("PCAS01,5");                          // 115200 baud
+    if (gpsHeardAt(115200)) gpsBaud = 115200;
+    else Serial1.updateBaudRate(9600);               // it didn't listen, carry on as before
+  }
+  gpsCommand("PCAS03,1,0,5,5,1,0,0,0,0,0,,,0,0");    // position and speed every time, satellite lists every 5th
+  gpsCommand(gpsBaud == 115200 ? "PCAS02,200" : "PCAS02,500");   // 5 a second, or 2 if the baud rate is stuck
+}
+
+// Measures the real update rate, and looks for the GPS again if it goes quiet.
+void watchGps() {
+  static uint32_t lastGood = 0, goodAt = 0, rateAt = 0, rateCount = 0;
+  uint32_t now = millis();
+  if (now - rateAt >= 5000) {
+    gpsRate = (gpsReadings - rateCount) * 1000.0f / (now - rateAt);
+    rateAt = now; rateCount = gpsReadings;
+  }
+  if (gps.passedChecksum() != lastGood) { lastGood = gps.passedChecksum(); goodAt = now; gpsRetries = 0; }
+  if (now - goodAt >= 15000 && gpsRetries < 5) { gpsRetries++; goodAt = now; setupGps(1); }
+}
+
 // ---------- LOGIC ----------
 bool haveFix() { return gps.location.isValid() && gps.location.age() < 3000; }
 
 // Standing still, a GPS still reports a few km/h of jitter, about the same as walking. What tells them
 // apart is the position: jitter wobbles on the spot, walking covers ground. So this also looks at how
-// far you really got over the last 5 readings (5 seconds).
+// far you really got over the last 3 to 4 seconds. Works at any GPS update rate.
 bool reallyMoving = false;
 float shownKmh = 0;
 void updateSpeed(float kmh, double lat, double lon, float hdop) {
-  static double pastLat[5], pastLon[5];
-  static int count = 0, fast = 0, still = 0;
-  static uint32_t lastAt = 0;
-  if (millis() - lastAt > 5000) count = 0;           // the signal was gone, start over
-  lastAt = millis();
-  bool full = count >= 5;
-  double covered = full ? TinyGPSPlus::distanceBetween(pastLat[count % 5], pastLon[count % 5], lat, lon) : 0;
-  pastLat[count % 5] = lat; pastLon[count % 5] = lon;
-  count = count >= 100 ? 51 : count + 1;             // keeps counting without ever overflowing
+  static double pastLat[4], pastLon[4];              // one position per second
+  static int count = 0, fast = 0;
+  static uint32_t lastAt = 0, savedAt = 0, fastSince = 0, stillFrom = 0;
+  uint32_t now = millis();
+  float dt = (now - lastAt) / 1000.0f;
+  if (dt > 3) { count = 0; fast = 0; stillFrom = now; }   // the signal was gone, start over
+  lastAt = now;
+  bool full = count >= 4;
+  double covered = full ? TinyGPSPlus::distanceBetween(pastLat[count % 4], pastLon[count % 4], lat, lon) : 0;
+  if (count == 0 || now - savedAt >= 950) {
+    pastLat[count % 4] = lat; pastLon[count % 4] = lon;
+    count = count >= 100 ? 41 : count + 1;           // keeps counting without ever overflowing
+    savedAt = now;
+  }
+  if (kmh < 5) fast = 0;
+  else if (fast++ == 0) fastSince = now;
+  bool clearlyFast = fast >= 2 && now - fastSince >= 400;
+  bool walking = full && covered >= 3 && kmh >= 2 && hdop <= 3;
+  if (!(kmh < 1 || (kmh < 3 && covered < 2.5))) stillFrom = now;
 
-  fast = kmh >= 5 ? fast + 1 : 0;
-  bool walking = full && covered >= 4.5 && kmh >= 2 && hdop <= 3;
-  still = kmh < 1 || (kmh < 3 && covered < 3) ? still + 1 : 0;
-  if (!reallyMoving && (fast >= 2 || walking)) { reallyMoving = true; shownKmh = kmh; still = 0; }
-  else if (reallyMoving && still >= 3) reallyMoving = false;
-  // At low speed the readings jump around, so average them. Riding speed is shown as it comes.
-  shownKmh = kmh >= 15 || kmh < 1 ? kmh : shownKmh + (kmh - shownKmh) * 0.4f;
+  if (!reallyMoving && (clearlyFast || walking)) { reallyMoving = true; shownKmh = kmh; stillFrom = now; }
+  else if (reallyMoving && now - stillFrom >= 2000) reallyMoving = false;
+  // At low speed the readings jump around, so average about a second. Riding speed is shown as it comes.
+  shownKmh = kmh >= 15 || kmh < 1 ? kmh : shownKmh + (kmh - shownKmh) * (1 - expf(-dt / 1.2f));
 }
 float speedKmh() {
   return reallyMoving && haveFix() && gps.speed.isValid() && gps.speed.age() < 3000 ? shownKmh : 0;
@@ -388,13 +462,16 @@ void cleanName(char *n) {
     if (*c < 32 || *c > 126 || *c == '"' || *c == '\\') *c = '?';
 }
 
+void updateHeading() {
+  if (speedKmh() > 2.5 && gps.course.isValid()) { heading = gps.course.deg(); headingKnown = true; }
+}
+
 void onNewFix() {
   if (!haveFix() || !gps.hdop.isValid() || gps.hdop.hdop() > 5) return;
   double lat = gps.location.lat(), lon = gps.location.lng();
   float v = speedKmh();
   if (!homeSet && gps.hdop.hdop() < 3) { homeLat = lat; homeLon = lon; homeSet = true; }
   if (v > topKmh) topKmh = v;
-  if (v > 3 && gps.course.isValid()) { heading = gps.course.deg(); headingKnown = true; }
   if (!tripAnchor) { lastLat = lat; lastLon = lon; tripAnchor = true; }
   double step = TinyGPSPlus::distanceBetween(lastLat, lastLon, lat, lon);
   if (v > 0 && step >= 8) { tripM += step; lastLat = lat; lastLon = lon; }
@@ -948,13 +1025,13 @@ void sendData() {
   snprintf(j, sizeof(j),
     "{\"name\":\"%s\",\"id\":\"%s\",\"buddy\":\"%s\",\"banner\":\"%s\",\"bg\":\"%s\",\"fg\":\"%s\",\"fix\":%d,\"kmh\":%d,\"top\":%d,\"trip\":%.1f,\"alt\":%d,"
     "\"hdgOk\":%d,\"hdg\":%d,\"buddyM\":%ld,\"buddyDeg\":%d,\"startM\":%ld,\"startDeg\":%d,\"batt\":%d,\"battLow\":%d,\"debug\":{\"Battery\":\"%.2f V\",\"Version\":\"" VERSION "\","
-    "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
+    "\"Satellites\":%d,\"HDOP\":%.1f,\"GPS updates per second\":%.1f,\"GPS baud\":%lu,\"GPS characters\":%lu,\"My position\":\"%.6f, %.6f\",\"Heading\":%d,"
     "\"Rider 2 position\":\"%.6f, %.6f\",\"Rider 2 packets\":%lu,\"Last packet (ms ago)\":%ld,"
     "\"Radio limit (dBm)\":%.1f,\"OLED\":\"%s\",\"TF card\":\"%s\",\"Map memory\":\"%s\",\"Free memory\":%lu,\"Uptime (s)\":%lu}}",
     myName, boardId, b.any ? b.p.name : "", n.text, n.webBg, n.webFg, fix, (int)lroundf(speedKmh()), (int)lroundf(topKmh), tripM / 1000, (int)gps.altitude.meters(),
     headingKnown, (int)heading, bm, bd, sm, sd,
     batteryKnown() ? batteryPercent() : -1, batteryLow(), batteryV,
-    (int)gps.satellites.value(), (double)gps.hdop.hdop(), (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
+    (int)gps.satellites.value(), (double)gps.hdop.hdop(), gpsRate, (unsigned long)gpsBaud, (unsigned long)gps.charsProcessed(), lat, lon, (int)heading,
     b.any ? b.lat : 0.0, b.any ? b.lon : 0.0, (unsigned long)rxCount, b.any ? (long)b.age : -1L,
     power / 4.0, oledOk ? "OK" : "not found", sdOk ? "OK" : "not found", mapMem ? "OK" : "PSRAM off", (unsigned long)ESP.getFreeHeap(), (unsigned long)(millis() / 1000));
   server.send(200, "application/json", j);
@@ -1100,6 +1177,7 @@ void setup() {
   findBattery();
   startOled();
   oledStartStep(1, "GPS");
+  setupGps(2);
   oledStartStep(2, "Screen");
   tft.init();
   tft.setRotation(1);
@@ -1131,11 +1209,16 @@ void loop() {
     readSatChar(c);
     if (gps.encode(c)) {
       bool newSpeed = gps.speed.isUpdated(), newPlace = gps.location.isUpdated();   // reading them clears these
-      if (newSpeed && gps.location.isValid())
+      if (newSpeed && gps.location.isValid()) {
         updateSpeed(gps.speed.kmph(), gps.location.lat(), gps.location.lng(), gps.hdop.hdop());
+        updateHeading();
+        gpsReadings++;
+      }
       if (newPlace) onNewFix();
     }
   }
+
+  watchGps();
 
   RideState before = myState();
   updateStopped();
